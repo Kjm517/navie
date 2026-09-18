@@ -121,7 +121,7 @@ class _QuizFigureViewState extends ConsumerState<QuizFigureView> {
                   ),
                 )
               : CustomPaint(
-                  painter: _FigurePainter(
+                  painter: QuizFigurePainter(
                     image: image,
                     figure: widget.question.figure,
                     spot: widget.question.highlight,
@@ -137,8 +137,12 @@ class _QuizFigureViewState extends ConsumerState<QuizFigureView> {
 }
 
 /// Draws the page zoomed to the marked structure, with a ring around it.
-class _FigurePainter extends CustomPainter {
-  _FigurePainter({
+///
+/// Public so a test can paint it and read the pixels back: whether a callout
+/// number is still legible under its ring, or a key is really hidden, is not
+/// something the surrounding widget can answer.
+class QuizFigurePainter extends CustomPainter {
+  QuizFigurePainter({
     required this.image,
     required this.figure,
     required this.spot,
@@ -273,9 +277,12 @@ class _FigurePainter extends CustomPainter {
           box.h * ih * sy,
         );
 
+    final ringed = diagram.mark;
     for (var i = 0; i < diagram.erase.length; i++) {
       final box = toView(diagram.erase[i]).inflate(3);
-      final isTarget = i == diagram.targetIndex;
+      // With a ringed callout the covers are only there to hide the caption's
+      // key, so they carry no numbers and none of them is the target.
+      final isTarget = ringed == null && i == diagram.targetIndex;
       final rrect = RRect.fromRectAndRadius(box, const Radius.circular(5));
 
       // Opaque: a translucent wash leaves the word readable underneath, which
@@ -288,8 +295,27 @@ class _FigurePainter extends CustomPainter {
           ..strokeWidth = isTarget ? 2.5 : 1
           ..color = isTarget ? marker : coverLine,
       );
-      _paintNumber(canvas, box, i + 1, isTarget);
+      if (ringed == null) _paintNumber(canvas, box, i + 1, isTarget);
     }
+
+    if (ringed != null) _paintRing(canvas, toView(ringed));
+  }
+
+  /// Rings a callout number the book printed, without covering it.
+  void _paintRing(Canvas canvas, Rect box) {
+    final ring = RRect.fromRectAndRadius(
+      box.inflate(math.max(5, box.shortestSide * 0.35)),
+      const Radius.circular(9),
+    );
+    // A wash rather than a fill: the digit underneath is the question.
+    canvas.drawRRect(ring, Paint()..color = marker.withValues(alpha: 0.16));
+    canvas.drawRRect(
+      ring,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.5
+        ..color = marker,
+    );
   }
 
   /// The number a student answers against. The asked-about one is filled.
@@ -353,7 +379,7 @@ class _FigurePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_FigurePainter old) =>
+  bool shouldRepaint(QuizFigurePainter old) =>
       old.image != image ||
       old.spot != spot ||
       old.figure != figure ||

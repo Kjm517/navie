@@ -16,6 +16,7 @@ import 'dart:ui' as ui;
 import '../pages/page_background_service.dart';
 import 'figure_finder.dart';
 import 'figure_labels.dart';
+import 'figure_legend.dart';
 import 'figure_pixels.dart';
 import 'quiz_models.dart';
 import 'quiz_quality.dart';
@@ -160,8 +161,43 @@ class QuizSourceLocator {
         if (regions.isEmpty) continue;
         pagesWithFigure++;
 
+        // A key under the plate is the better source when there is one: the
+        // book has already written the question and the answer, and the
+        // callout numbers are printed where a marker would have to go.
+        final legend = parseFigureLegend(lines);
+
         for (final region in regions) {
           if (out.length >= maxQuestions) break;
+          if (legend.isNotEmpty) {
+            final callouts = calloutsInside(region.box, lines);
+            if (callouts.length >= 2) {
+              final crop = calloutRegion(region.box, callouts);
+              final questions = identificationFromLegend(
+                page.pageIndex,
+                callouts,
+                legend,
+                region: crop,
+                // The key gives every answer away, so any of it inside the
+                // crop is covered.
+                hide: [
+                  for (final line in lines)
+                    if (_entryLine(line) && _within(crop, line, slack: 0))
+                      QuizHighlight(
+                        x: line.x,
+                        y: line.y,
+                        w: line.w,
+                        h: line.h,
+                        precise: true,
+                      ),
+                ],
+                max: maxQuestions - out.length,
+              );
+              if (questions.isNotEmpty) {
+                out.addAll(questions);
+                continue;
+              }
+            }
+          }
           // Only the lines inside the picture. The slide's title and bullets
           // sit outside it, so they cannot become answers.
           final inside = [
@@ -190,6 +226,11 @@ class QuizSourceLocator {
       pagesWithFigure: pagesWithFigure,
     );
   }
+
+  /// True when a line reads like one line of a figure's key, so it has to be
+  /// covered if it shows inside the crop.
+  static bool _entryLine(PdfTextLine line) =>
+      RegExp(r'\d{1,2}\s*[—–−-]\s*\w').hasMatch(line.text);
 
   /// Whether a text line falls within [region], allowing a little overhang for
   /// a label that sits just outside the artwork it points at.

@@ -488,6 +488,7 @@ class QuizFigure {
     required this.region,
     required this.erase,
     required this.targetIndex,
+    this.mark,
   });
 
   /// The part of the page to show, in 0–1 page space.
@@ -499,14 +500,26 @@ class QuizFigure {
   /// Which of [erase] this question asks about; it gets the emphasised marker.
   final int targetIndex;
 
-  /// The box being asked about, or null if the index is out of range.
+  /// A box to ring rather than cover, for a figure the book already numbered.
+  ///
+  /// The two paths are opposites. Where a diagram prints its parts' names, the
+  /// names have to be hidden or the question answers itself. Where it prints
+  /// callout numbers and decodes them in a caption, the number is the question:
+  /// covering it would leave a student staring at an unmarked drawing.
+  final QuizHighlight? mark;
+
+  /// The box being asked about — the ringed callout, or the covered label.
   QuizHighlight? get target =>
-      targetIndex >= 0 && targetIndex < erase.length ? erase[targetIndex] : null;
+      mark ??
+      (targetIndex >= 0 && targetIndex < erase.length
+          ? erase[targetIndex]
+          : null);
 
   Map<String, dynamic> toJson() => {
         'region': region.toJson(),
         'erase': [for (final box in erase) box.toJson()],
         'targetIndex': targetIndex,
+        if (mark != null) 'mark': mark!.toJson(),
       };
 
   /// Reads a region without the area cap [QuizHighlight.tryParse] applies.
@@ -549,12 +562,16 @@ class QuizFigure {
         if (box != null) boxes.add(box);
       }
     }
-    if (boxes.isEmpty) return null;
+    final mark = QuizHighlight.tryParse(raw['mark']);
+    // One or the other has to be there: a figure with nothing covered and
+    // nothing ringed is a picture with no question attached to it.
+    if (boxes.isEmpty && mark == null) return null;
     final index = (raw['targetIndex'] as num?)?.toInt() ?? 0;
     return QuizFigure(
       region: region,
       erase: boxes,
-      targetIndex: index.clamp(0, boxes.length - 1),
+      targetIndex: boxes.isEmpty ? 0 : index.clamp(0, boxes.length - 1),
+      mark: mark,
     );
   }
 }
