@@ -49,6 +49,10 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
       TextEditingController(text: widget.initialEmail ?? '');
   var _attachDiagnostics = true;
   var _busy = false;
+  /// Shown inside the sheet. A SnackBar cannot be used for anything that
+  /// happens while this is open: the sheet covers the bottom of the screen, so
+  /// the message renders behind it and the send looks like it did nothing.
+  String? _error;
   final _attachments = <PlatformFile>[];
   static const _maxAttachments = 5;
   static const _maxBytes = 25 * 1024 * 1024;
@@ -101,9 +105,7 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
         : _subject.text.trim();
     final description = _description.text.trim();
     if (description.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please describe what went wrong.')),
-      );
+      setState(() => _error = 'Please describe what went wrong.');
       return;
     }
 
@@ -134,7 +136,10 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
       });
     }
 
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
     final result = await UserTelemetry.submitBugReport(
       category: _category.name,
       subject: subject,
@@ -155,9 +160,7 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
       return;
     }
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(result.error ?? 'Could not send bug report.')),
-    );
+    setState(() => _error = result.error ?? 'Could not send bug report.');
   }
 
   /// Sends without a token, for someone who cannot get past sign-in.
@@ -167,9 +170,7 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
   Future<void> _sendSignedOut() async {
     final description = _description.text.trim();
     if (description.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please describe what went wrong.')),
-      );
+      setState(() => _error = 'Please describe what went wrong.');
       return;
     }
 
@@ -181,7 +182,10 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
         ..writeln('Summary: $subject');
     }
 
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
     final result = await UserTelemetry.submitSignInReport(
       description: body.toString(),
       device: _deviceLabel,
@@ -199,9 +203,7 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
       );
       return;
     }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(result.error ?? 'Could not send the report.')),
-    );
+    setState(() => _error = result.error ?? 'Could not send the report.');
   }
 
   static String _categoryLabel(BugCategory c) => switch (c) {
@@ -356,6 +358,37 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
                 ],
               ),
               const SizedBox(height: 16),
+              ],
+              if (_error != null) ...[
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 11,
+                  ),
+                  decoration: BoxDecoration(
+                    color: t.fill,
+                    borderRadius: BorderRadius.circular(Radii.inner),
+                    border: Border.all(color: t.line),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.error_outline_rounded,
+                        size: 18,
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          _error!,
+                          style: TextStyle(fontSize: 13, color: t.text),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
               ],
               FilledButton.icon(
                 onPressed: _busy ? null : _send,

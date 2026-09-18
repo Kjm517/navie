@@ -129,6 +129,14 @@ abstract final class UserTelemetry {
       if (response.statusCode < 400) {
         return const BugReportSubmitResult.success();
       }
+      if (response.statusCode == 404) {
+        // The route is missing, which means the Worker has not been deployed.
+        // The Worker's own "Not found" body is true but useless to someone
+        // who only wants to know whether to try again.
+        return const BugReportSubmitResult.failure(
+          'Reporting is temporarily unavailable. Please try again later.',
+        );
+      }
       String message = 'Could not send the report (${response.statusCode}).';
       try {
         final body = jsonDecode(response.body);
