@@ -297,6 +297,10 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
         images: images,
         config: _config.copyWith(count: remaining),
         ai: ai,
+        // The pixel scan already answered "where are the pictures?" for this
+        // run. Telling the model is free, and checking it afterwards is what
+        // stops a marker landing on a paragraph.
+        figureRegions: harvest.figureRegions,
       );
     } catch (e) {
       debugPrint('Gemini quiz failed: $e');

@@ -76,13 +76,23 @@ class FigureHarvest {
     required this.pagesRead,
     required this.pagesWithText,
     this.pagesWithFigure = 0,
+    this.figureRegions = const {},
   });
 
   const FigureHarvest.empty()
       : questions = const [],
         pagesRead = 0,
         pagesWithText = 0,
-        pagesWithFigure = 0;
+        pagesWithFigure = 0,
+        figureRegions = const {};
+
+  /// Where the pictures are, per page index — including pages that were
+  /// scanned and turned out to have none, which is why an empty list is not
+  /// the same as a missing key.
+  ///
+  /// Handed to the model so it knows where it may place a marker, and used
+  /// again afterwards to check that it did.
+  final Map<int, List<QuizHighlight>> figureRegions;
 
   final List<QuizQuestion> questions;
   final int pagesRead;
@@ -142,6 +152,7 @@ class QuizSourceLocator {
     if (pages.isEmpty) return const FigureHarvest.empty();
     final reader = _acquireReader();
     final out = <QuizQuestion>[];
+    final regionsByPage = <int, List<QuizHighlight>>{};
     var pagesWithText = 0;
     var pagesWithFigure = 0;
     try {
@@ -158,6 +169,9 @@ class QuizSourceLocator {
         // way round meant a slide's bullets decided there was no figure, and
         // the diagram sitting next to them was never even examined.
         final regions = await _figuresOn(page, lines, backgrounds);
+        // Recorded before the early return: "scanned, found nothing" is the
+        // useful half of this map.
+        regionsByPage[page.pageIndex] = [for (final r in regions) r.box];
         if (regions.isEmpty) continue;
         pagesWithFigure++;
 
@@ -242,6 +256,7 @@ class QuizSourceLocator {
       pagesRead: pages.length,
       pagesWithText: pagesWithText,
       pagesWithFigure: pagesWithFigure,
+      figureRegions: regionsByPage,
     );
   }
 

@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../../features/editor/quiz/quiz_models.dart';
 import 'ai_gateway_client.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
@@ -83,6 +84,7 @@ class GeminiService {
     required Set<String> questionKinds,
     required String difficulty,
     String? additionalInstructions,
+    Map<int, List<QuizHighlight>> figureRegions = const {},
   }) async {
     if (!enabled) {
       throw StateError(
@@ -125,6 +127,7 @@ class GeminiService {
         difficulty: difficulty,
         additionalInstructions: additionalInstructions,
         hasImages: images.isNotEmpty,
+        figureRegions: figureRegions,
       ),
     });
     return _generateParts(parts);
@@ -171,6 +174,7 @@ class GeminiService {
     required String difficulty,
     String? additionalInstructions,
     bool hasImages = false,
+    Map<int, List<QuizHighlight>> figureRegions = const {},
   }) {
     final kindDescriptions = <String>[];
     if (kinds.contains('multipleChoice')) {
@@ -290,7 +294,7 @@ The student is shown the page image with a marker drawn on it and types what the
 - "acceptedAnswer" is the label a student would write: "Golgi apparatus", "mitochondrion", "left ventricle".
 - "choices" is [].
 - If a page has no figure worth labelling, write a different kind instead. Do not invent a marker position.
-''' : 'Do not emit identification.'}
+${figureRegionHint(figureRegions)}''' : 'Do not emit identification.'}
 
 SOURCE QUOTE (this is what the student is shown)
 "sourceQuote" is ONE sentence copied CHARACTER FOR CHARACTER out of the page text above — the sentence that states the answer.
@@ -303,6 +307,44 @@ highlight x/y/w/h are 0–1 fractions of the page image covering the source pass
 $context
 ${additionalInstructions != null ? '\nAdditional instructions: $additionalInstructions' : ''}
 ''';
+  }
+
+  /// Tells the model where the app found pictures, and that it may not mark
+  /// anything anywhere else.
+  ///
+  /// The app locates figures in the rendered pixels before asking for
+  /// anything, so it knows something the model keeps getting wrong: which
+  /// parts of a page are artwork. Handing that over is cheaper than arguing
+  /// with the answer afterwards — though the answer is checked afterwards
+  /// too, because a model that is told a constraint is not a model that
+  /// honours it.
+  @visibleForTesting
+  static String figureRegionHint(Map<int, List<QuizHighlight>> regions) {
+    if (regions.isEmpty) return '';
+    final lines = <String>[];
+    final withFigures = <int>[];
+    for (final entry in regions.entries) {
+      if (entry.value.isEmpty) continue;
+      withFigures.add(entry.key);
+      final boxes = [
+        for (final box in entry.value)
+          '{"x":${box.x.toStringAsFixed(2)},"y":${box.y.toStringAsFixed(2)},'
+              '"w":${box.w.toStringAsFixed(2)},"h":${box.h.toStringAsFixed(2)}}',
+      ].join(', ');
+      lines.add('- Page ${entry.key + 1}: $boxes');
+    }
+    if (lines.isEmpty) {
+      return '\nThe app scanned these pages and found no figure on any of '
+          'them. Do not write identification items at all.\n';
+    }
+    final scanned = regions.keys.map((i) => i + 1).toList()..sort();
+    return '\nThe app located the pictures on these pages by scanning the '
+        'rendered image. These boxes are 0-1 fractions of the page:\n'
+        '${lines.join('\n')}\n'
+        'Your "highlight" for an identification item MUST sit inside one of '
+        'the boxes listed for that page. Pages scanned without a figure '
+        '(${scanned.where((p) => !withFigures.contains(p - 1)).join(', ')}) '
+        'have nothing to identify — write another kind for those.\n';
   }
 
   /// Example JSON rows for the kinds the user actually selected.

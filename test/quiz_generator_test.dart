@@ -655,4 +655,95 @@ void main() {
     );
     expect(kept, [mc]);
   });
+
+  group('keepMarkersOnFigures', () {
+    QuizQuestion identification(int page, QuizHighlight at) => QuizQuestion(
+          kind: QuizKind.identification,
+          prompt: 'What is the marked structure?',
+          choices: const [],
+          correctIndex: 0,
+          acceptedAnswer: 'mitochondrion',
+          explanation:
+              'The marked organelle is a mitochondrion, where ATP is generated '
+              'by cellular respiration at the inner membrane.',
+          pageIndex: page,
+          highlight: at,
+        );
+
+    const plate = QuizHighlight(x: 0.10, y: 0.10, w: 0.60, h: 0.50);
+
+    test('keeps a marker that lands on the picture', () {
+      final kept = keepMarkersOnFigures(
+        [identification(3, const QuizHighlight(x: 0.30, y: 0.30, w: 0.06, h: 0.05))],
+        {3: const [plate]},
+      );
+      expect(kept, hasLength(1));
+    });
+
+    test('drops one that lands on the prose beside it', () {
+      final kept = keepMarkersOnFigures(
+        [identification(3, const QuizHighlight(x: 0.20, y: 0.80, w: 0.40, h: 0.02))],
+        {3: const [plate]},
+      );
+      expect(kept, isEmpty);
+    });
+
+    test('drops every marker on a page scanned and found figureless', () {
+      final kept = keepMarkersOnFigures(
+        [identification(4, const QuizHighlight(x: 0.30, y: 0.30, w: 0.06, h: 0.05))],
+        {3: const [plate], 4: const []},
+      );
+      expect(kept, isEmpty);
+    });
+
+    test('has no opinion about a page that was never scanned', () {
+      // Better an occasional bad item than silently dropping every one when
+      // there was no scan to judge against.
+      final kept = keepMarkersOnFigures(
+        [identification(9, const QuizHighlight(x: 0.30, y: 0.30, w: 0.06, h: 0.05))],
+        {3: const [plate]},
+      );
+      expect(kept, hasLength(1));
+    });
+
+    test('leaves the other kinds alone', () {
+      final mcq = QuizQuestion(
+        kind: QuizKind.multipleChoice,
+        prompt: 'Where is ATP generated in animal cells?',
+        choices: const ['Mitochondria', 'Lysosomes', 'Nucleus', 'Golgi'],
+        correctIndex: 0,
+        acceptedAnswer: 'Mitochondria',
+        explanation:
+            'Mitochondria generate ATP through cellular respiration at the '
+            'inner mitochondrial membrane.',
+        pageIndex: 4,
+        highlight: const QuizHighlight(x: 0.1, y: 0.9, w: 0.5, h: 0.02),
+      );
+      expect(keepMarkersOnFigures([mcq], {4: const []}), hasLength(1));
+    });
+
+    test('never second-guesses a question harvested from the page itself', () {
+      // These carry their own crop and were built from the book's own labels,
+      // so the region list has nothing to add.
+      final harvested = QuizQuestion(
+        kind: QuizKind.identification,
+        prompt: 'What is labelled 3 on this figure?',
+        choices: const [],
+        correctIndex: 0,
+        acceptedAnswer: 'cytocenter',
+        explanation:
+            'The key under the figure names this part, and reading it against '
+            'the parts around it is what the plate is for.',
+        pageIndex: 4,
+        highlight: const QuizHighlight(x: 0.8, y: 0.2, w: 0.02, h: 0.01),
+        figure: const QuizFigure(
+          region: plate,
+          erase: [],
+          targetIndex: 0,
+          mark: QuizHighlight(x: 0.8, y: 0.2, w: 0.02, h: 0.01),
+        ),
+      );
+      expect(keepMarkersOnFigures([harvested], {4: const []}), hasLength(1));
+    });
+  });
 }

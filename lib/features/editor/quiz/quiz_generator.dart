@@ -39,6 +39,9 @@ Future<List<QuizQuestion>> generateExamQuiz({
   required AiQuizGenerator ai,
   String? additionalInstructions,
   List<QuizSourceImage> images = const [],
+  /// Where the app found pictures, per page. Steers the model, and then
+  /// checks it: see [keepMarkersOnFigures].
+  Map<int, List<QuizHighlight>> figureRegions = const {},
 }) async {
   final pages = compactQuizPages(passages);
   if (pages.isEmpty && images.isEmpty) {
@@ -71,9 +74,13 @@ Future<List<QuizQuestion>> generateExamQuiz({
       images: images,
       config: config.copyWith(count: ask),
       additionalInstructions: extra,
+      figureRegions: figureRegions,
     );
     final batch = keepRequestedKinds(
-      keepExamStyle(alignQuestionsToSource(raw, pages)),
+      keepMarkersOnFigures(
+        keepExamStyle(alignQuestionsToSource(raw, pages)),
+        figureRegions,
+      ),
       config.kinds,
     );
     debugPrint(
@@ -94,6 +101,53 @@ Future<List<QuizQuestion>> generateExamQuiz({
     );
   }
   return kept.take(wanted).toList();
+}
+
+/// Drops identification items whose marker does not land on a picture.
+///
+/// The model is told where the figures are, and still marks a paragraph — it
+/// is reading a page image, and a heading in a coloured band looks as much
+/// like a figure to it as a micrograph does. The app knows better, because it
+/// found the pictures in the pixels before asking.
+///
+/// [regions] carries a key for every page that was scanned, so an empty list
+/// means "looked, nothing there" while a missing key means "never looked".
+/// Only the first is grounds for dropping anything: with no scan at all this
+/// has no opinion, and silently discarding every identification item would be
+/// worse than the occasional bad one.
+List<QuizQuestion> keepMarkersOnFigures(
+  List<QuizQuestion> questions,
+  Map<int, List<QuizHighlight>> regions, {
+  double slack = 0.05,
+}) {
+  if (regions.isEmpty) return questions;
+  bool insideAFigure(QuizQuestion q) {
+    final hl = q.highlight;
+    if (hl == null) return false;
+    final boxes = regions[q.pageIndex];
+    if (boxes == null) return true; // page never scanned
+    for (final box in boxes) {
+      // The centre, not the whole box: a marker may legitimately overhang the
+      // artwork it points at, and models draw loose boxes.
+      final cx = hl.x + hl.w / 2;
+      final cy = hl.y + hl.h / 2;
+      if (cx >= box.x - slack &&
+          cy >= box.y - slack &&
+          cx <= box.x + box.w + slack &&
+          cy <= box.y + box.h + slack) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return [
+    for (final q in questions)
+      if (q.kind != QuizKind.identification ||
+          q.figure != null ||
+          insideAFigure(q))
+        q,
+  ];
 }
 
 List<QuizQuestion> keepExamStyle(List<QuizQuestion> questions) => [
@@ -148,6 +202,7 @@ class AiQuizGenerator {
     List<QuizSourceImage> images = const [],
     required QuizConfig config,
     String? additionalInstructions,
+    Map<int, List<QuizHighlight>> figureRegions = const {},
   }) async {
     final result = await _gemini.generateQuiz(
       textPages: textPages,
@@ -156,6 +211,7 @@ class AiQuizGenerator {
       questionKinds: config.kinds.map(_kindName).toSet(),
       difficulty: _difficultyName(config.difficulty),
       additionalInstructions: additionalInstructions,
+      figureRegions: figureRegions,
     );
     unawaited(UserTelemetry.recordAiUsage(
       feature: 'quiz',
