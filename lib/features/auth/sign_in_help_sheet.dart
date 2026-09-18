@@ -1,20 +1,16 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../app/design.dart';
-import '../../core/sync/user_telemetry.dart';
+import '../settings/bug_report_sheet.dart';
 
 /// Help for someone who cannot get past the sign-in screen.
 ///
-/// The ordinary bug reporter cannot serve these people: it stamps the report
-/// with the signed-in user and posts to a route that requires a token, and
-/// anyone locked out has neither. So this offers the same kind of form,
-/// against `POST /user/sign-in-report` — the one unauthenticated write in the
-/// Worker — and the report lands in the same admin Bug reports console.
-///
-/// Self-serve comes first regardless: the four fixes below cover nearly every
-/// sign-in failure we have actually seen, and a fix now beats a reply later.
-class SignInHelpSheet extends StatefulWidget {
+/// Self-serve comes first: the four fixes below cover nearly every sign-in
+/// failure we have actually seen, and a fix now beats a reply later. What is
+/// left goes to [BugReportSheet], the same form as everywhere else in the app
+/// — signed out it posts to the Worker's unauthenticated sign-in report route,
+/// so the report still reaches the admin Bug reports console.
+class SignInHelpSheet extends StatelessWidget {
   const SignInHelpSheet({super.key, this.initialEmail});
 
   /// Whatever they had typed on the sign-in screen, so they do not retype it.
@@ -28,70 +24,6 @@ class SignInHelpSheet extends StatefulWidget {
       useSafeArea: true,
       constraints: const BoxConstraints(maxWidth: 560),
       builder: (_) => SignInHelpSheet(initialEmail: initialEmail),
-    );
-  }
-
-  @override
-  State<SignInHelpSheet> createState() => _SignInHelpSheetState();
-}
-
-class _SignInHelpSheetState extends State<SignInHelpSheet> {
-  late final _email = TextEditingController(text: widget.initialEmail ?? '');
-  final _description = TextEditingController();
-  var _busy = false;
-
-  @override
-  void dispose() {
-    _email.dispose();
-    _description.dispose();
-    super.dispose();
-  }
-
-  /// Nearly every sign-in report comes down to the device or the network, and
-  /// asking afterwards costs a round trip with someone already frustrated.
-  String get _deviceLabel {
-    if (kIsWeb) return 'Web';
-    return switch (defaultTargetPlatform) {
-      TargetPlatform.android => 'Android',
-      TargetPlatform.iOS => 'iOS',
-      TargetPlatform.macOS => 'macOS',
-      TargetPlatform.windows => 'Windows',
-      TargetPlatform.linux => 'Linux',
-      TargetPlatform.fuchsia => 'Fuchsia',
-    };
-  }
-
-  Future<void> _send() async {
-    final description = _description.text.trim();
-    if (description.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Please describe what happens when you try to sign in.'),
-        ),
-      );
-      return;
-    }
-
-    setState(() => _busy = true);
-    final result = await UserTelemetry.submitSignInReport(
-      description: description,
-      device: _deviceLabel,
-      email: _email.text,
-    );
-    if (!mounted) return;
-    setState(() => _busy = false);
-
-    if (result.ok) {
-      Navigator.of(context).pop();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Report sent. We will look into it and get you in.'),
-        ),
-      );
-      return;
-    }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(result.error ?? 'Could not send the report.')),
     );
   }
 
@@ -159,49 +91,30 @@ class _SignInHelpSheetState extends State<SignInHelpSheet> {
                   style: TextStyle(fontSize: 13.5, color: t.textSecondary),
                 ),
                 const SizedBox(height: 14),
-                TextField(
-                  controller: _email,
-                  enabled: !_busy,
-                  keyboardType: TextInputType.emailAddress,
-                  autocorrect: false,
-                  decoration: const InputDecoration(
-                    labelText: 'Your email',
-                    hintText: 'So we can reply',
-                  ),
-                  textInputAction: TextInputAction.next,
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _description,
-                  enabled: !_busy,
-                  minLines: 3,
-                  maxLines: 6,
-                  maxLength: 4000,
-                  decoration: const InputDecoration(
-                    labelText: 'What happens?',
-                    hintText: 'The exact message, and what you tried',
-                    alignLabelWithHint: true,
-                  ),
-                ),
-                const SizedBox(height: 4),
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
-                    onPressed: _busy ? null : _send,
-                    icon: _busy
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.send_rounded, size: 18),
-                    label: Text(_busy ? 'Sending…' : 'Send report'),
+                    onPressed: () {
+                      // Replace this sheet rather than stacking a second one
+                      // on top of it: two modal sheets deep on a phone leaves
+                      // no room for the keyboard. The navigator's own context
+                      // is used to open the next one, because this sheet's
+                      // context is gone the moment it pops.
+                      final navigator = Navigator.of(context);
+                      navigator.pop();
+                      BugReportSheet.show(
+                        navigator.context,
+                        initialEmail: initialEmail,
+                      );
+                    },
+                    icon: const Icon(Icons.bug_report_outlined, size: 18),
+                    label: const Text('Report a problem'),
                   ),
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  'We only receive what you type here, plus your platform '
-                  '($_deviceLabel).',
+                  'We only receive what you type in the form, plus which '
+                  'platform you are on.',
                   style: TextStyle(fontSize: 11.5, color: t.textFaint),
                 ),
               ],
