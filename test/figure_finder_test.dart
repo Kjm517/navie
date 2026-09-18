@@ -305,6 +305,79 @@ void main() {
       );
     });
 
+    test('a ruled table of terms is not a picture', () {
+      // The anatomy-table case: a grid whose cells hold single terms. It
+      // defeats every earlier test — erase the words and the grid is
+      // contiguous, has an edge at every rule, and covers so little of the box
+      // that the text test passes. What gives it away is that the ink *is*
+      // the rules.
+      final page = Page(200, 200);
+      final cells = <QuizHighlight>[];
+      const left = 0.10, top = 0.20, right = 0.90, bottom = 0.80;
+      for (final y in [0.20, 0.35, 0.50, 0.65, 0.80]) {
+        page.fill(left, y, right - left, 0.006, r: 20, g: 20, b: 20);
+      }
+      for (final x in [0.10, 0.37, 0.64, 0.90]) {
+        page.fill(x, top, 0.005, bottom - top, r: 20, g: 20, b: 20);
+      }
+      for (final x in [0.12, 0.39, 0.66]) {
+        for (final y in [0.24, 0.39, 0.54, 0.69]) {
+          final box = QuizHighlight(x: x, y: y, w: 0.20, h: 0.02);
+          cells.add(box);
+          page.type(box.x, box.y, box.w, box.h);
+        }
+      }
+      expect(
+        findFigureRegions(
+          rgba: page.rgba,
+          width: page.width,
+          height: page.height,
+          textBoxes: cells,
+        ),
+        isEmpty,
+      );
+    });
+
+    test('a photograph is not mistaken for ruling, though its rows are dense',
+        () {
+      // Every row of a photo is inked all the way across, exactly like a rule.
+      // Thickness is the difference: a rule is a few pixels, a photo is the
+      // whole box.
+      final page = Page(160, 160)..fill(0.15, 0.15, 0.65, 0.60, r: 90, g: 70, b: 60);
+      // Some texture, or it is a flat fill and the detail test rejects it.
+      for (var i = 0; i < 20; i++) {
+        page.fill(0.15 + i * 0.032, 0.15, 0.016, 0.60, r: 140, g: 110, b: 95);
+      }
+      expect(
+        findFigureRegions(
+          rgba: page.rgba,
+          width: page.width,
+          height: page.height,
+        ),
+        hasLength(1),
+      );
+    });
+
+    test('a framed diagram survives — a border is ruling, the drawing is not',
+        () {
+      final page = Page(160, 160)..drawing(0.12, 0.15, 0.70, 0.60);
+      // Draw a box around it, the way a textbook frames a plate.
+      page.fill(0.10, 0.13, 0.74, 0.006, r: 20, g: 20, b: 20);
+      page.fill(0.10, 0.77, 0.74, 0.006, r: 20, g: 20, b: 20);
+      page.fill(0.10, 0.13, 0.005, 0.64, r: 20, g: 20, b: 20);
+      page.fill(0.83, 0.13, 0.005, 0.64, r: 20, g: 20, b: 20);
+      final found = findFigureRegions(
+        rgba: page.rgba,
+        width: page.width,
+        height: page.height,
+      );
+      // The frame is its own component and is correctly read as ruling; what
+      // has to survive is the drawing inside it.
+      expect(found, hasLength(1));
+      expect(found.first.box.x, closeTo(0.12, 0.03));
+      expect(found.first.box.w, closeTo(0.70, 0.06));
+    });
+
     test('returns the largest first and caps how many', () {
       final page = Page(200, 200);
       for (var i = 0; i < 6; i++) {
