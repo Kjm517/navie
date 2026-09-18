@@ -108,3 +108,11 @@ MAX_DOCUMENT_PROCESSING_MB = "50"
 # budget limits out of [vars] and left the gateway with no providers at all.
 [ai]
 binding = "AI"
+
+# Per-IP limit for POST /user/sign-in-report, the one route that takes no
+# token — it exists for people who cannot sign in, so it cannot require an
+# account. Five a minute is generous for a person and useless for a script.
+[[ratelimits]]
+name = "SIGN_IN_REPORT_LIMIT"
+namespace_id = "1001"
+simple = { limit = 5, period = 60 }

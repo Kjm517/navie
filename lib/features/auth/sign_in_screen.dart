@@ -310,7 +310,7 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
                     // it needs the account they cannot get into — so this is
                     // the only route they have for telling us.
                     TextButton(
-                      onPressed: () => SignInHelpSheet.show(context),
+                      onPressed: () => SignInHelpSheet.show(context, initialEmail: _email.text),
                       child: Text(
                         'Trouble signing in?',
                         style: TextStyle(
