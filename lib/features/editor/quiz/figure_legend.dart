@@ -233,3 +233,49 @@ List<QuizQuestion> identificationFromLegend(
   }
   return out;
 }
+
+/// The callout number for [answer], when the plate's key names it.
+///
+/// This is the trick that makes a model-written identification item safe: the
+/// model is good at saying *what* a structure is and unreliable at saying
+/// *where*. The book is the other way round. Matching the model's answer
+/// against the printed key takes the half each is good at, and the marker
+/// ends up on a number the typesetter placed.
+QuizHighlight? calloutForAnswer(
+  String answer,
+  List<PdfTextLine> lines,
+  List<QuizHighlight> regions,
+) {
+  final wantedText = normaliseTerm(answer);
+  if (wantedText.isEmpty) return null;
+  final legend = parseFigureLegend(lines);
+  if (legend.isEmpty) return null;
+
+  int? wanted;
+  for (final entry in legend.entries) {
+    if (normaliseTerm(entry.value) == wantedText) {
+      // The same name against two numbers cannot be told apart, so neither is
+      // safe to point at.
+      if (wanted != null) return null;
+      wanted = entry.key;
+    }
+  }
+  if (wanted == null) return null;
+
+  for (final region in regions) {
+    for (final callout in calloutsInside(region, lines)) {
+      if (callout.number == wanted) return callout.box;
+    }
+  }
+  return null;
+}
+
+/// Strips the case, punctuation and bracketed asides that stop two spellings
+/// of the same name from matching. It does not attempt to be clever: near
+/// misses should fail, because a near miss is a different structure.
+String normaliseTerm(String raw) => raw
+    .toLowerCase()
+    .replaceAll(RegExp(r'\([^)]*\)'), ' ')
+    .replaceAll(RegExp(r'[^a-z0-9 ]'), ' ')
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();

@@ -18,12 +18,14 @@ import '../../settings/entitlements.dart';
 import '../../settings/premium_plan_sheet.dart';
 import '../../settings/quiz_upgrade_sheet.dart';
 import '../pages/page_background_service.dart';
+import '../search/document_text_service.dart';
 import '../providers.dart';
 import 'quiz_align.dart';
 import 'quiz_generator.dart';
 import 'quiz_history.dart';
 import 'quiz_history_page.dart';
 import 'quiz_figure_view.dart';
+import 'figure_pages.dart';
 import 'quiz_models.dart';
 import 'quiz_queue.dart';
 import 'quiz_source_locator.dart';
@@ -212,7 +214,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       _progress = 0.06;
     });
     final service = ref.read(documentTextServiceProvider);
-    final pagesToExtract = _pagesToExtract();
+    final pagesToExtract = await _pagesToExtract(service);
     _sourcePages = pagesToExtract;
     await service.index(
       widget.documentId,
@@ -338,6 +340,16 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     if (!mounted) return;
     await ref.read(quizQueueProvider.notifier).remove(widget.documentId);
     if (!mounted) return;
+    // The model marks a structure but has no idea how much of the page to
+    // show. The app does — it found the figure — so the crop is fitted here
+    // rather than guessed outwards from the marker.
+    questions = await ref.read(quizSourceLocatorProvider).anchorIdentification(
+          selectedPages,
+          questions,
+          harvest.figureRegions,
+          backgrounds: backgrounds,
+        );
+    if (!mounted) return;
     questions = [...harvested, ...questions];
     if (questions.isEmpty) {
       setState(() {
@@ -448,13 +460,40 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
   /// Cap so a 25-question quiz doesn't extract a 900-page textbook first.
   static const _kQuizPageCap = 100;
 
-  Set<int> _pagesToExtract() {
+  /// Which pages this run will read.
+  ///
+  /// Over the cap the quiz has to sample, and an even spread is right for
+  /// prose and wrong for figures: every eighth page of an atlas is text, so
+  /// "All pages" found no diagrams in a book full of them while a hand-picked
+  /// range of the same book worked. Pages whose stored text announces a plate
+  /// go in first when the quiz wants identification.
+  Future<Set<int>> _pagesToExtract(DocumentTextService service) async {
     final filter = _config.source.pageFilter(
       outline: _outlineTree,
       pageCount: widget.pageCount,
     );
     final all = filter ?? {for (var i = 0; i < widget.pageCount; i++) i};
-    return samplePageIndices(all, _kQuizPageCap);
+    if (all.length <= _kQuizPageCap) return all;
+
+    final wantsFigures = _config.kinds.contains(QuizKind.identification);
+    var figurePages = const <int>{};
+    if (wantsFigures) {
+      try {
+        figurePages =
+            await service.figurePageCandidates(widget.documentId, all);
+      } catch (e) {
+        // Only an optimisation; an even spread is still a valid sample.
+        debugPrint('Could not look for figure pages: $e');
+      }
+    }
+    return chooseQuizPages(
+      all: all,
+      cap: _kQuizPageCap,
+      figurePages: figurePages,
+      wantsIdentification: wantsFigures,
+      identificationOnly:
+          wantsFigures && _config.kinds.length == 1,
+    );
   }
 
   Future<List<QuizSourceImage>> _pageImagesForQuiz(

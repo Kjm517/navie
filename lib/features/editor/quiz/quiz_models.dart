@@ -370,6 +370,9 @@ class QuizQuestion {
     QuizHighlight? highlight,
     bool clearHighlight = false,
     QuizAnswerLocation? location,
+    // Carried, not dropped: a copy of an identification question without its
+    // figure is a question with nothing to look at.
+    QuizFigure? figure,
   }) =>
       QuizQuestion(
         kind: kind,
@@ -382,6 +385,7 @@ class QuizQuestion {
         sourceQuote: sourceQuote,
         highlight: clearHighlight ? null : (highlight ?? this.highlight),
         location: location ?? this.location,
+        figure: figure ?? this.figure,
       );
 }
 

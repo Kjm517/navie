@@ -11,6 +11,7 @@ import '../../../core/models/outline_entry.dart';
 import '../../../core/storage/asset_store.dart';
 import '../../../core/sync/file_sync.dart';
 import '../../library/data/asset_repository.dart';
+import '../quiz/figure_pages.dart';
 import 'native_pdf_text.dart';
 import 'outline_heading_detector.dart';
 
@@ -282,6 +283,32 @@ class DocumentTextService {
 
   /// True when any of [pageIndices] (or the whole document) still has no
   /// extraction attempt stored. Distinguishes "parser skipped" from "scan".
+  /// Pages whose already-extracted text announces an illustration.
+  ///
+  /// Free evidence: text is stored on the page row as it is indexed, so this
+  /// is one query and no rendering. It returns nothing for a document nobody
+  /// has indexed yet, and the caller falls back to an even sample — which is
+  /// exactly what it did before this existed.
+  Future<Set<int>> figurePageCandidates(
+    String documentId,
+    Set<int> within,
+  ) async {
+    if (within.isEmpty) return const {};
+    final rows = await (_db.select(_db.notePages)
+          ..where(
+            (p) =>
+                p.documentId.equals(documentId) &
+                p.deletedAt.isNull() &
+                p.searchText.isNotNull(),
+          ))
+        .get();
+    return {
+      for (final row in rows)
+        if (within.contains(row.pageIndex) && looksLikeFigurePage(row.searchText))
+          row.pageIndex,
+    };
+  }
+
   Future<bool> hasUnextractedPages(
     String documentId, {
     Set<int>? pageIndices,

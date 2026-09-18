@@ -37,6 +37,7 @@ class _QuizFigureViewState extends ConsumerState<QuizFigureView> {
   ui.Image? _image;
   bool _loading = true;
   Color _arrow = const Color(kMarkerRed);
+  MarkerApproach _approach = MarkerApproach.right;
 
   @override
   void initState() {
@@ -100,9 +101,12 @@ class _QuizFigureViewState extends ConsumerState<QuizFigureView> {
     final marked = widget.question.figure?.target ??
         widget.question.highlight?.asStructureMarker();
     if (image == null || marked == null) return;
-    final colour = await markerColourOnPage(image, marked);
+    final plan = await markerPlanOnPage(image, marked);
     if (!mounted) return;
-    setState(() => _arrow = Color(colour));
+    setState(() {
+      _arrow = Color(plan.colour);
+      _approach = plan.approach;
+    });
   }
 
   @override
@@ -142,6 +146,7 @@ class _QuizFigureViewState extends ConsumerState<QuizFigureView> {
                     coverColor: t.surface,
                     coverLine: t.line,
                     arrowColor: _arrow,
+                    approach: _approach,
                   ),
                   size: Size.infinite,
                 ),
@@ -164,6 +169,7 @@ class QuizFigurePainter extends CustomPainter {
     required this.coverColor,
     required this.coverLine,
     this.arrowColor = const Color(0xFFD32F2F),
+    this.approach = MarkerApproach.right,
   });
 
   final ui.Image image;
@@ -181,6 +187,10 @@ class QuizFigurePainter extends CustomPainter {
 
   /// Colour of the arrow, chosen against the pixels it will sit on.
   final Color arrowColor;
+
+  /// Which side it flies in from — the emptiest one, so it is never taken for
+  /// a leader line belonging to the plate.
+  final MarkerApproach approach;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -246,29 +256,30 @@ class QuizFigurePainter extends CustomPainter {
     _paintArrow(canvas, size, target.center);
   }
 
-  /// Points at [tip] from whichever side has the most room.
+  /// Points at [tip] from the side with the most empty paper.
   ///
-  /// A ring says "somewhere in here" and grows vague as the box does. An arrow
-  /// says one place. It comes in from the side with more space so it flies
-  /// over the margin rather than across the structure being named.
+  /// A ring says "somewhere in here" and gets vaguer as the box gets bigger.
+  /// This says one place twice over: the head arrives at the structure, and a
+  /// filled dot sits on the exact point — on a crowded plate the difference
+  /// between the head and the point is two structures.
   void _paintArrow(Canvas canvas, Size size, Offset tip) {
-    final fromLeft = tip.dx > size.width / 2;
-    final length = math.min(size.width * 0.28, 120.0);
-    final gap = math.max(10.0, size.shortestSide * 0.04);
-    final start = Offset(
-      fromLeft ? tip.dx - length : tip.dx + length,
-      tip.dy,
-    );
-    final end = Offset(
-      fromLeft ? tip.dx - gap : tip.dx + gap,
-      tip.dy,
-    );
+    final (dx, dy) = switch (approach) {
+      MarkerApproach.left => (-1.0, 0.0),
+      MarkerApproach.right => (1.0, 0.0),
+      MarkerApproach.above => (0.0, -1.0),
+      MarkerApproach.below => (0.0, 1.0),
+    };
+    final length = math.min(size.shortestSide * 0.34, 130.0);
+    final gap = math.max(9.0, size.shortestSide * 0.035);
+    final start = Offset(tip.dx + dx * length, tip.dy + dy * length);
+    final end = Offset(tip.dx + dx * gap, tip.dy + dy * gap);
 
-    // A dark outline under the shaft, so the arrow reads on pale bone and on
-    // a dark micrograph alike without having to match either.
+    // An outline under everything, so the marker reads on pale bone and on a
+    // dark micrograph alike without having to match either.
     final outline = arrowColor.computeLuminance() > 0.5
-        ? const Color(0x99000000)
-        : const Color(0x55FFFFFF);
+        ? const Color(0xAA000000)
+        : const Color(0x88FFFFFF);
+
     void shaft(Color color, double width) {
       canvas.drawLine(
         start,
@@ -280,25 +291,34 @@ class QuizFigurePainter extends CustomPainter {
       );
     }
 
-    shaft(outline, 7);
+    shaft(outline, 7.5);
     shaft(arrowColor, 4);
 
-    final head = math.max(11.0, size.shortestSide * 0.045);
-    final direction = fromLeft ? 1.0 : -1.0;
+    final head = math.max(12.0, size.shortestSide * 0.05);
+    final px = -dy, py = dx;
     final path = Path()
-      ..moveTo(end.dx + direction * head * 0.9, end.dy)
-      ..lineTo(end.dx - direction * head * 0.25, end.dy - head * 0.62)
-      ..lineTo(end.dx - direction * head * 0.25, end.dy + head * 0.62)
+      ..moveTo(end.dx - dx * head * 0.9, end.dy - dy * head * 0.9)
+      ..lineTo(
+        end.dx + dx * head * 0.25 + px * head * 0.6,
+        end.dy + dy * head * 0.25 + py * head * 0.6,
+      )
+      ..lineTo(
+        end.dx + dx * head * 0.25 - px * head * 0.6,
+        end.dy + dy * head * 0.25 - py * head * 0.6,
+      )
       ..close();
     canvas.drawPath(
       path,
       Paint()
         ..color = outline
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 3
+        ..strokeWidth = 3.5
         ..strokeJoin = StrokeJoin.round,
     );
     canvas.drawPath(path, Paint()..color = arrowColor);
+
+    canvas.drawCircle(tip, 4.5, Paint()..color = outline);
+    canvas.drawCircle(tip, 3, Paint()..color = arrowColor);
   }
 
   /// Draws the figure with every label covered and numbered.
@@ -441,6 +461,7 @@ class QuizFigurePainter extends CustomPainter {
   @override
   bool shouldRepaint(QuizFigurePainter old) =>
       old.arrowColor != arrowColor ||
+      old.approach != approach ||
       old.image != image ||
       old.spot != spot ||
       old.figure != figure ||

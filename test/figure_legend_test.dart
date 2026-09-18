@@ -167,4 +167,52 @@ void main() {
       expect(parsed.acceptedAnswer, q.acceptedAnswer);
     });
   });
+
+  group('calloutForAnswer', () {
+    test('puts the marker on the number the book printed', () {
+      final lines = cellPlate();
+      final box = calloutForAnswer('mitochondrion', lines, const [artwork]);
+      // 12 is mitochondrion in this plate's key, and 12 sits on the left.
+      expect(box, isNotNull);
+      expect(box!.x, closeTo(0.10, 0.01));
+      expect(box.y, closeTo(0.49, 0.01));
+    });
+
+    test('matches through case, punctuation and a bracketed aside', () {
+      final lines = cellPlate();
+      // The key reads "cytolemma (cell membrane)".
+      expect(calloutForAnswer('Cytolemma', lines, const [artwork]), isNotNull);
+      expect(calloutForAnswer('cytolemma.', lines, const [artwork]), isNotNull);
+    });
+
+    test('refuses a name the key uses twice', () {
+      // 7 and 9 are both "nucleus": pointing at either would mark a student
+      // wrong for answering about the other.
+      expect(calloutForAnswer('nucleus', cellPlate(), const [artwork]), isNull);
+    });
+
+    test('refuses a near miss rather than guessing', () {
+      expect(
+        calloutForAnswer('mitochondria', cellPlate(), const [artwork]),
+        isNull,
+      );
+      expect(
+        calloutForAnswer('optic canal', cellPlate(), const [artwork]),
+        isNull,
+      );
+    });
+
+    test('has nothing to offer on a page with no key', () {
+      final prose = [
+        line('The cytolemma performs the function of reception and is', 0.1,
+            0.4, w: 0.8),
+      ];
+      expect(calloutForAnswer('cytolemma', prose, const [artwork]), isNull);
+    });
+
+    test('ignores an answer that is empty or punctuation', () {
+      expect(calloutForAnswer('', cellPlate(), const [artwork]), isNull);
+      expect(calloutForAnswer('  —  ', cellPlate(), const [artwork]), isNull);
+    });
+  });
 }

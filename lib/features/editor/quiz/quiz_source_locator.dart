@@ -265,6 +265,138 @@ class QuizSourceLocator {
   static bool _entryLine(PdfTextLine line) =>
       RegExp(r'\d{1,2}\s*[—–−-]\s*\w').hasMatch(line.text);
 
+  /// Makes a model-written identification item point at something real, or
+  /// throws it away.
+  ///
+  /// A model reading a page image will place a marker in the wrong place
+  /// often enough to matter, and an identification question whose arrow is
+  /// wrong is worse than no question: the student learns the wrong structure
+  /// and the app looks confident about it. Three passes, in order of how much
+  /// they can be trusted:
+  ///
+  /// 1. If the plate has a printed key and the model's answer is one of its
+  ///    entries, the marker moves onto that entry's callout number. The book
+  ///    placed it, not the model, so it is exact.
+  /// 2. Failing that, the marker is kept only if it lands inside a picture the
+  ///    pixel scan found — and the crop becomes that whole picture, because a
+  ///    tight crop around a marker shows a patch of flat colour.
+  /// 3. Otherwise the question goes. A page with no picture on it cannot have
+  ///    a marked structure, whatever the model wrote.
+  ///
+  /// Pages the harvest never reached are scanned here, so a page the model
+  /// claims a figure on is always checked against one.
+  Future<List<QuizQuestion>> anchorIdentification(
+    List<NotePage> pages,
+    List<QuizQuestion> questions,
+    Map<int, List<QuizHighlight>> regions, {
+    PageBackgroundService? backgrounds,
+  }) async {
+    if (questions.isEmpty) return questions;
+    final byIndex = {for (final page in pages) page.pageIndex: page};
+    final reader = _acquireReader();
+    final lineCache = <int, List<PdfTextLine>>{};
+    final regionCache = {
+      for (final entry in regions.entries) entry.key: entry.value,
+    };
+    try {
+      final out = <QuizQuestion>[];
+      for (final question in questions) {
+        if (question.kind != QuizKind.identification ||
+            question.figure != null) {
+          out.add(question);
+          continue;
+        }
+        final page = byIndex[question.pageIndex];
+        if (page == null) {
+          out.add(question);
+          continue;
+        }
+        final lines =
+            lineCache[question.pageIndex] ??= await reader.lines(page);
+        final pageRegions = regionCache[question.pageIndex] ??= [
+          for (final r in await _figuresOn(page, lines, backgrounds)) r.box,
+        ];
+        if (pageRegions.isEmpty) {
+          debugPrint(
+            'Dropping identification on page ${page.pageIndex + 1}: '
+            'no figure there to mark',
+          );
+          continue;
+        }
+
+        final anchored = calloutForAnswer(
+          question.acceptedAnswer,
+          lines,
+          pageRegions,
+        );
+        final marker =
+            anchored ?? question.highlight?.asStructureMarker();
+        if (marker == null) continue;
+        final region = anchored != null
+            ? _regionHolding(pageRegions, anchored) ?? pageRegions.first
+            : _regionHolding(pageRegions, marker);
+        if (region == null) {
+          debugPrint(
+            'Dropping identification on page ${page.pageIndex + 1}: '
+            'marker is not on the figure',
+          );
+          continue;
+        }
+
+        final crop = region.grownTo(kMinCropWidth, kMinCropHeight);
+        out.add(
+          question.copyWith(
+            highlight: marker,
+            figure: QuizFigure(
+              region: crop,
+              // The key names every structure on the plate. Showing the whole
+              // figure means showing what sits under it.
+              erase: [
+                for (final line in lines)
+                  if (_entryLine(line) && _within(crop, line, slack: 0))
+                    QuizHighlight(
+                      x: line.x,
+                      y: line.y,
+                      w: line.w,
+                      h: line.h,
+                      precise: true,
+                    ),
+              ],
+              targetIndex: 0,
+              mark: marker,
+            ),
+          ),
+        );
+      }
+      return out;
+    } catch (e) {
+      debugPrint('Could not anchor identification questions: $e');
+      return questions;
+    } finally {
+      _releaseReader();
+    }
+  }
+
+  /// The region [marker] sits in, or null when it sits in none of them.  /// The region [marker] sits in, or null when it sits in none of them.
+  static QuizHighlight? _regionHolding(
+    List<QuizHighlight>? regions,
+    QuizHighlight marker, {
+    double slack = 0.05,
+  }) {
+    if (regions == null) return null;
+    final cx = marker.x + marker.w / 2;
+    final cy = marker.y + marker.h / 2;
+    for (final region in regions) {
+      if (cx >= region.x - slack &&
+          cy >= region.y - slack &&
+          cx <= region.x + region.w + slack &&
+          cy <= region.y + region.h + slack) {
+        return region;
+      }
+    }
+    return null;
+  }
+
   /// Whether a text line falls within [region], allowing a little overhang for
   /// a label that sits just outside the artwork it points at.
   static bool _within(QuizHighlight region, PdfTextLine line, {double slack = 0.03}) =>
