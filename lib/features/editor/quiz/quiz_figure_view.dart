@@ -378,7 +378,13 @@ class QuizFigurePainter extends CustomPainter {
       if (ringed == null) _paintNumber(canvas, box, i + 1, isTarget);
     }
 
-    if (ringed != null) _paintRing(canvas, toView(ringed));
+    if (ringed != null) {
+      if (diagram.arrow) {
+        _paintArrow(canvas, size, toView(ringed).center);
+      } else {
+        _paintRing(canvas, toView(ringed));
+      }
+    }
   }
 
   /// Rings a callout number the book printed, without covering it.

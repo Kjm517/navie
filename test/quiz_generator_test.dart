@@ -746,4 +746,68 @@ void main() {
       expect(keepMarkersOnFigures([harvested], {4: const []}), hasLength(1));
     });
   });
+
+  group('an identification question with nothing to show', () {
+    QuizQuestion bare(String prompt) => QuizQuestion(
+          kind: QuizKind.identification,
+          prompt: prompt,
+          choices: const [],
+          correctIndex: 0,
+          acceptedAnswer: 'osteon',
+          explanation:
+              'An osteon is a central canal with its surrounding concentric '
+              'lamellae, the structural unit of compact bone.',
+          pageIndex: 72,
+        );
+
+    test('is still shown as a question, just without a figure', () {
+      final q = bare('What are the central canals of compact bone called?');
+      expect(q.showsFigure, isFalse);
+      expect(q.kind, QuizKind.identification);
+    });
+
+    test('a question with a marker still shows one', () {
+      final q = bare('What is the marked structure?').copyWith(
+        highlight: const QuizHighlight(x: 0.3, y: 0.3, w: 0.05, h: 0.05),
+      );
+      expect(q.showsFigure, isTrue);
+    });
+
+    test('clearing the figure really clears it', () {
+      final q = bare('What is this?').copyWith(
+        figure: const QuizFigure(
+          region: QuizHighlight(x: 0, y: 0, w: 1, h: 1),
+          erase: [],
+          targetIndex: 0,
+          mark: QuizHighlight(x: 0.3, y: 0.3, w: 0.05, h: 0.05),
+        ),
+      );
+      expect(q.figure, isNotNull);
+      expect(q.copyWith(clearFigure: true, clearHighlight: true).showsFigure,
+          isFalse);
+    });
+
+    test('the arrow flag survives a round trip through history', () {
+      final q = bare('What is the marked structure?').copyWith(
+        figure: const QuizFigure(
+          region: QuizHighlight(x: 0.1, y: 0.1, w: 0.6, h: 0.5),
+          erase: [],
+          targetIndex: 0,
+          mark: QuizHighlight(x: 0.3, y: 0.3, w: 0.05, h: 0.05),
+          arrow: true,
+        ),
+      );
+      expect(QuizQuestion.fromJson(q.toJson()).figure?.arrow, isTrue);
+      // And a ring stays a ring.
+      final ringed = q.copyWith(
+        figure: QuizFigure(
+          region: q.figure!.region,
+          erase: const [],
+          targetIndex: 0,
+          mark: q.figure!.mark,
+        ),
+      );
+      expect(QuizQuestion.fromJson(ringed.toJson()).figure?.arrow, isFalse);
+    });
+  });
 }

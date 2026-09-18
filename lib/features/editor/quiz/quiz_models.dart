@@ -361,6 +361,16 @@ class QuizQuestion {
     );
   }
 
+  /// Whether this question has anything to show.
+  ///
+  /// Identification used to mean "render a figure" by kind alone, so a
+  /// question the app could not anchor to a picture still opened a viewer and
+  /// showed whatever happened to be at those coordinates — a column of body
+  /// text, in the worst cases. A question with nothing to point at is a
+  /// perfectly good exam question; it just does not come with a picture.
+  bool get showsFigure =>
+      kind == QuizKind.identification && (figure != null || highlight != null);
+
   QuizQuestion copyWith({
     List<String>? choices,
     int? correctIndex,
@@ -373,6 +383,7 @@ class QuizQuestion {
     // Carried, not dropped: a copy of an identification question without its
     // figure is a question with nothing to look at.
     QuizFigure? figure,
+    bool clearFigure = false,
   }) =>
       QuizQuestion(
         kind: kind,
@@ -385,7 +396,7 @@ class QuizQuestion {
         sourceQuote: sourceQuote,
         highlight: clearHighlight ? null : (highlight ?? this.highlight),
         location: location ?? this.location,
-        figure: figure ?? this.figure,
+        figure: clearFigure ? null : (figure ?? this.figure),
       );
 }
 
@@ -493,6 +504,7 @@ class QuizFigure {
     required this.erase,
     required this.targetIndex,
     this.mark,
+    this.arrow = false,
   });
 
   /// The part of the page to show, in 0–1 page space.
@@ -512,6 +524,14 @@ class QuizFigure {
   /// covering it would leave a student staring at an unmarked drawing.
   final QuizHighlight? mark;
 
+  /// Point at [mark] with an arrow rather than ringing it.
+  ///
+  /// A ring is right for a callout number the book printed: it is tight, and
+  /// the number inside it is the question. An arrow is right for a structure
+  /// nobody numbered, where a ring would have to be drawn around a guess at
+  /// the structure's extent.
+  final bool arrow;
+
   /// The box being asked about — the ringed callout, or the covered label.
   QuizHighlight? get target =>
       mark ??
@@ -524,6 +544,7 @@ class QuizFigure {
         'erase': [for (final box in erase) box.toJson()],
         'targetIndex': targetIndex,
         if (mark != null) 'mark': mark!.toJson(),
+        if (arrow) 'arrow': true,
       };
 
   /// Reads a region without the area cap [QuizHighlight.tryParse] applies.
@@ -576,6 +597,7 @@ class QuizFigure {
       erase: boxes,
       targetIndex: boxes.isEmpty ? 0 : index.clamp(0, boxes.length - 1),
       mark: mark,
+      arrow: raw['arrow'] == true,
     );
   }
 }

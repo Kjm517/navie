@@ -302,7 +302,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
         // The pixel scan already answered "where are the pictures?" for this
         // run. Telling the model is free, and checking it afterwards is what
         // stops a marker landing on a paragraph.
-        figureRegions: harvest.figureRegions,
+        figureRegions: harvest.figureBoxes,
       );
     } catch (e) {
       debugPrint('Gemini quiz failed: $e');
@@ -1829,7 +1829,7 @@ class _TakingView extends StatelessWidget {
               ),
             ),
             SizedBox(height: tablet ? 22 : 18),
-            if (question.kind.needsFigure) ...[
+            if (question.showsFigure) ...[
               QuizFigureView(
                 documentId: documentId,
                 question: question,

@@ -92,7 +92,13 @@ class FigureHarvest {
   ///
   /// Handed to the model so it knows where it may place a marker, and used
   /// again afterwards to check that it did.
-  final Map<int, List<QuizHighlight>> figureRegions;
+  final Map<int, List<FigureRegion>> figureRegions;
+
+  /// The same thing as plain boxes, for the callers that only need geometry.
+  Map<int, List<QuizHighlight>> get figureBoxes => {
+        for (final entry in figureRegions.entries)
+          entry.key: [for (final region in entry.value) region.box],
+      };
 
   final List<QuizQuestion> questions;
   final int pagesRead;
@@ -152,7 +158,7 @@ class QuizSourceLocator {
     if (pages.isEmpty) return const FigureHarvest.empty();
     final reader = _acquireReader();
     final out = <QuizQuestion>[];
-    final regionsByPage = <int, List<QuizHighlight>>{};
+    final regionsByPage = <int, List<FigureRegion>>{};
     var pagesWithText = 0;
     var pagesWithFigure = 0;
     try {
@@ -171,7 +177,7 @@ class QuizSourceLocator {
         final regions = await _figuresOn(page, lines, backgrounds);
         // Recorded before the early return: "scanned, found nothing" is the
         // useful half of this map.
-        regionsByPage[page.pageIndex] = [for (final r in regions) r.box];
+        regionsByPage[page.pageIndex] = regions;
         if (regions.isEmpty) continue;
         pagesWithFigure++;
 
@@ -288,7 +294,7 @@ class QuizSourceLocator {
   Future<List<QuizQuestion>> anchorIdentification(
     List<NotePage> pages,
     List<QuizQuestion> questions,
-    Map<int, List<QuizHighlight>> regions, {
+    Map<int, List<FigureRegion>> regions, {
     PageBackgroundService? backgrounds,
   }) async {
     if (questions.isEmpty) return questions;
@@ -313,33 +319,42 @@ class QuizSourceLocator {
         }
         final lines =
             lineCache[question.pageIndex] ??= await reader.lines(page);
-        final pageRegions = regionCache[question.pageIndex] ??= [
-          for (final r in await _figuresOn(page, lines, backgrounds)) r.box,
-        ];
-        if (pageRegions.isEmpty) {
-          debugPrint(
-            'Dropping identification on page ${page.pageIndex + 1}: '
-            'no figure there to mark',
-          );
-          continue;
-        }
+        final pageRegions = regionCache[question.pageIndex] ??=
+            await _figuresOn(page, lines, backgrounds);
+        final boxes = [for (final r in pageRegions) r.box];
 
+        // The book's own key first: it placed the number, so it is exact.
         final anchored = calloutForAnswer(
           question.acceptedAnswer,
           lines,
-          pageRegions,
+          boxes,
         );
-        final marker =
-            anchored ?? question.highlight?.asStructureMarker();
-        if (marker == null) continue;
+        final loose = question.highlight?.asStructureMarker();
+        // A guessed marker is only trusted on a region that looks like
+        // artwork. Without that, a column of body text passes for a plate and
+        // the card shows a crop of prose with a ring on it.
+        final pictorial = [
+          for (final region in pageRegions)
+            if (region.inkRatio >= kPictorialInk) region.box,
+        ];
+        final marker = anchored ?? loose;
         final region = anchored != null
-            ? _regionHolding(pageRegions, anchored) ?? pageRegions.first
-            : _regionHolding(pageRegions, marker);
-        if (region == null) {
-          debugPrint(
-            'Dropping identification on page ${page.pageIndex + 1}: '
-            'marker is not on the figure',
-          );
+            ? _regionHolding(boxes, anchored)
+            : (loose == null ? null : _regionHolding(pictorial, loose));
+
+        if (marker == null || region == null) {
+          // Nothing to point at. The question itself may still be a good one
+          // — "What are the central canals of compact bone called?" needs no
+          // picture — so it is kept without one, unless its wording promises
+          // a marker it no longer has.
+          if (_promisesAMarker(question.prompt)) {
+            debugPrint(
+              'Dropping identification on page ${page.pageIndex + 1}: '
+              'nothing on that page to mark',
+            );
+            continue;
+          }
+          out.add(question.copyWith(clearHighlight: true, clearFigure: true));
           continue;
         }
 
@@ -364,6 +379,10 @@ class QuizSourceLocator {
               ],
               targetIndex: 0,
               mark: marker,
+              // A ring belongs on a printed callout number. A structure
+              // nobody numbered gets an arrow, because a ring would have to
+              // enclose a guess at where the structure ends.
+              arrow: anchored == null,
             ),
           ),
         );
@@ -376,6 +395,16 @@ class QuizSourceLocator {
       _releaseReader();
     }
   }
+
+  /// True when the wording only makes sense with a marker on screen.
+  ///
+  /// "What is the marked structure?" cannot be asked without one; "What are
+  /// the central canals of compact bone called?" can.
+  static bool _promisesAMarker(String prompt) => RegExp(
+        r'\b(marked|labell?ed|indicated|circled|highlighted|arrow|'
+        r'shown here|in the (figure|diagram|image|picture))\b',
+        caseSensitive: false,
+      ).hasMatch(prompt);
 
   /// The region [marker] sits in, or null when it sits in none of them.  /// The region [marker] sits in, or null when it sits in none of them.
   static QuizHighlight? _regionHolding(
