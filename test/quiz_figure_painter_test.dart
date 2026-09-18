@@ -174,4 +174,67 @@ void main() {
       expect(tight.asStructureMarker(), same(tight));
     });
   });
+
+  group('a marker that is not on the figure', () {
+    /// Older quizzes hold coordinates from before markers were anchored, and
+    /// the crop is shifted to stay on the sheet — so a marker in the outer
+    /// margin lands outside the view. Drawing to it puts an arrow in the
+    /// card's margin aimed at nothing, which is what a student then tries to
+    /// name.
+    Future<ByteData> paintWith(QuizFigure figure) async {
+      final image = await page();
+      addTearDown(image.dispose);
+      return render(
+        QuizFigurePainter(
+          image: image,
+          figure: figure,
+          spot: null,
+          marker: const Color(0xFFE0B341),
+          markerOn: const Color(0xFF1A1A1A),
+          coverColor: const Color(0xFFFFFFFF),
+          coverLine: const Color(0xFFDDDDDD),
+          arrowColor: const Color(0xFFD32F2F),
+        ),
+        const Size(200, 200),
+      );
+    }
+
+    bool hasRed(ByteData pixels) {
+      for (var i = 0; i < pixels.lengthInBytes; i += 4) {
+        if (pixels.getUint8(i) > 170 &&
+            pixels.getUint8(i + 1) < 90 &&
+            pixels.getUint8(i + 2) < 90) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    test('is not drawn at all', () async {
+      final pixels = await paintWith(
+        const QuizFigure(
+          region: QuizHighlight(x: 0.1, y: 0.1, w: 0.3, h: 0.3),
+          erase: [],
+          targetIndex: 0,
+          // Far outside the crop.
+          mark: QuizHighlight(x: 0.90, y: 0.90, w: 0.03, h: 0.03),
+          arrow: true,
+        ),
+      );
+      expect(hasRed(pixels), isFalse);
+    });
+
+    test('while one inside the crop still is', () async {
+      final pixels = await paintWith(
+        const QuizFigure(
+          region: QuizHighlight(x: 0.1, y: 0.1, w: 0.4, h: 0.4),
+          erase: [],
+          targetIndex: 0,
+          mark: QuizHighlight(x: 0.25, y: 0.25, w: 0.04, h: 0.04),
+          arrow: true,
+        ),
+      );
+      expect(hasRed(pixels), isTrue);
+    });
+  });
 }

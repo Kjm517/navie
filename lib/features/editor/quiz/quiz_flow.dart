@@ -460,6 +460,12 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
   /// Cap so a 25-question quiz doesn't extract a 900-page textbook first.
   static const _kQuizPageCap = 100;
 
+  /// How many pages' text to read when hunting for plates.
+  ///
+  /// Text extraction is cheap next to rendering — this is a search, and the
+  /// pages it finds are the ones that get rendered.
+  static const _kFigureSearchPages = 400;
+
   /// Which pages this run will read.
   ///
   /// Over the cap the quiz has to sample, and an even spread is right for
@@ -479,8 +485,34 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     var figurePages = const <int>{};
     if (wantsFigures) {
       try {
+        // Read the text of far more pages than the quiz will use, because
+        // captions are what say where the plates are and text costs a
+        // fraction of what rendering does. Without this the sample is blind:
+        // every ninth page of an atlas is prose, so "All pages" reported no
+        // diagrams in a book full of them. The text is stored, so the next
+        // quiz on this document skips straight past it.
+        if (mounted) {
+          setState(() {
+            _status = 'Looking for figures…';
+            _progress = 0.08;
+          });
+        }
+        final search = samplePageIndices(all, _kFigureSearchPages);
+        await service.index(
+          widget.documentId,
+          pageIndices: search,
+          onProgress: (p) {
+            if (mounted) {
+              setState(() => _progress = 0.08 + p * 0.10);
+            }
+          },
+        );
         figurePages =
             await service.figurePageCandidates(widget.documentId, all);
+        debugPrint(
+          'Figure search: ${figurePages.length} of ${search.length} pages '
+          'read look like plates',
+        );
       } catch (e) {
         // Only an optimisation; an even spread is still a valid sample.
         debugPrint('Could not look for figure pages: $e');
