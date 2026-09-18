@@ -47,6 +47,7 @@ class FigureFinderOptions {
     this.textPadding = 0.004,
     this.maxRegions = 4,
     this.minDetail = 0.06,
+    this.maxTextCoverage = 0.35,
   });
 
   /// Smaller than this share of the page and it is a bullet or a logo.
@@ -73,6 +74,17 @@ class FigureFinderOptions {
   /// A diagram is full of boundaries. Counting neighbour-to-neighbour changes
   /// separates the two without knowing what either depicts.
   final double minDetail;
+
+  /// How much of a region may be covered by the page's own type before it is
+  /// a block of text rather than a picture.
+  ///
+  /// The case this exists for is a textbook's tinted summary panel: a ruled
+  /// box of bulleted prose on a pale fill. Erasing its type leaves the fill,
+  /// which is large and contiguous, and the erased rectangles themselves put
+  /// edges everywhere, so it passes both the size and the detail test. It is
+  /// still text. A labelled plate runs at a fraction of this; prose columns
+  /// run well above it.
+  final double maxTextCoverage;
 }
 
 /// Finds pictures in an RGBA buffer, largest first.
@@ -92,7 +104,9 @@ List<FigureRegion> findFigureRegions({
 
   final background = _backgroundColour(rgba, width, height);
   final ink = _inkMask(rgba, width, height, background, options.inkThreshold);
-  _eraseText(ink, width, height, textBoxes, options.textPadding);
+  // Kept rather than discarded: the same pixels answer "was this a picture, or
+  // a page of type on a tint?" once a candidate region has been found.
+  final text = _eraseText(ink, width, height, textBoxes, options.textPadding);
 
   final components = _components(ink, width, height);
   final pageArea = width * height;
@@ -104,6 +118,7 @@ List<FigureRegion> findFigureRegions({
     if (ratio < options.minInkRatio) continue;
     final detail = _detailRatio(rgba, width, height, c, options.inkThreshold);
     if (detail < options.minDetail) continue;
+    if (_textCoverage(text, width, c) > options.maxTextCoverage) continue;
     out.add(
       FigureRegion(
         box: QuizHighlight(
@@ -208,13 +223,15 @@ Uint8List _inkMask(
   return mask;
 }
 
-void _eraseText(
+/// Blanks the text boxes in [mask] and returns where they were.
+Uint8List _eraseText(
   Uint8List mask,
   int width,
   int height,
   List<QuizHighlight> boxes,
   double padding,
 ) {
+  final text = Uint8List(width * height);
   for (final box in boxes) {
     final left = ((box.x - padding) * width).floor().clamp(0, width - 1);
     final right =
@@ -226,9 +243,26 @@ void _eraseText(
       final row = y * width;
       for (var x = left; x <= right; x++) {
         mask[row + x] = 0;
+        text[row + x] = 1;
       }
     }
   }
+  return text;
+}
+
+/// Share of [c]'s bounding box that the page's type covers.
+double _textCoverage(Uint8List text, int width, _Component c) {
+  final boxWidth = c.right - c.left + 1;
+  final boxHeight = c.bottom - c.top + 1;
+  if (boxWidth <= 0 || boxHeight <= 0) return 0;
+  var covered = 0;
+  for (var y = c.top; y <= c.bottom; y++) {
+    final row = y * width;
+    for (var x = c.left; x <= c.right; x++) {
+      if (text[row + x] != 0) covered++;
+    }
+  }
+  return covered / (boxWidth * boxHeight);
 }
 
 class _Component {

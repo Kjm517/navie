@@ -30,6 +30,20 @@ class Page {
     }
   }
 
+  /// Draws a line of type: separate marks, the way glyphs actually sit.
+  ///
+  /// This matters for the detail test. A solid bar has edges only at its rim
+  /// and scores like a flat fill; real lettering puts an edge every few
+  /// pixels, which is why a block of text passes a test meant to find line
+  /// art. A fixture drawn as bars would quietly stop reproducing that.
+  void type(double x, double y, double w, double h,
+      {int r = 25, int g = 25, int b = 30}) {
+    final glyphWidth = w / 26;
+    for (var i = 0; i < 26; i += 2) {
+      fill(x + i * glyphWidth, y, glyphWidth, h, r: r, g: g, b: b);
+    }
+  }
+
   /// Fills a 0–1 rectangle with a colour.
   void fill(double x, double y, double w, double h,
       {int r = 40, int g = 40, int b = 40}) {
@@ -216,6 +230,79 @@ void main() {
       );
       expect(found, hasLength(1));
       expect(found.first.box.x, closeTo(0.25, 0.04));
+    });
+
+    test('a tinted panel of type is text, not a picture', () {
+      // The shape that produced an identification question about a paragraph:
+      // a ruled summary box on a pale fill, holding three columns of bullets.
+      // Erasing its type leaves the tint — large, contiguous — and the erased
+      // rectangles put edges everywhere, so size and detail both pass. What
+      // says "text" is that the type covers most of the box.
+      final page = Page(200, 260)
+        // A tint strong enough to read as something drawn — a paler one never
+        // reaches the ink threshold and was never the problem.
+        ..fill(0.06, 0.20, 0.88, 0.50, r: 210, g: 205, b: 240);
+      final lines = <QuizHighlight>[];
+      for (final x in [0.08, 0.38, 0.68]) {
+        for (var i = 0; i < 14; i++) {
+          final box =
+              QuizHighlight(x: x, y: 0.215 + i * 0.034, w: 0.26, h: 0.024);
+          lines.add(box);
+          page.type(box.x, box.y, box.w, box.h);
+        }
+      }
+      final type = lines;
+      expect(
+        findFigureRegions(
+          rgba: page.rgba,
+          width: page.width,
+          height: page.height,
+          textBoxes: type,
+        ),
+        isEmpty,
+      );
+    });
+
+    test('a plate with its caption underneath is still a picture', () {
+      // The counter-case: a real figure carries some type, and rejecting on
+      // any type at all would throw away every labelled diagram in the book.
+      final page = Page(160, 200)..drawing(0.10, 0.15, 0.75, 0.50);
+      final caption = const QuizHighlight(x: 0.10, y: 0.67, w: 0.70, h: 0.02);
+      page.type(caption.x, caption.y, caption.w, caption.h);
+      final found = findFigureRegions(
+        rgba: page.rgba,
+        width: page.width,
+        height: page.height,
+        textBoxes: [caption],
+      );
+      expect(found, hasLength(1));
+      expect(found.first.box.w, closeTo(0.75, 0.06));
+    });
+
+    test('a diagram carrying its own labels survives the text test', () {
+      // Labels sit *on* the artwork, so they count against its coverage. A
+      // dozen of them still comes nowhere near a column of prose.
+      final page = Page(160, 200)..drawing(0.10, 0.15, 0.78, 0.60);
+      final labels = <QuizHighlight>[];
+      for (var i = 0; i < 10; i++) {
+        final box = QuizHighlight(
+          x: 0.14 + (i % 3) * 0.24,
+          y: 0.20 + (i ~/ 3) * 0.13,
+          w: 0.12,
+          h: 0.018,
+        );
+        labels.add(box);
+        page.type(box.x, box.y, box.w, box.h);
+      }
+      expect(
+        findFigureRegions(
+          rgba: page.rgba,
+          width: page.width,
+          height: page.height,
+          textBoxes: labels,
+        ),
+        hasLength(1),
+      );
     });
 
     test('returns the largest first and caps how many', () {

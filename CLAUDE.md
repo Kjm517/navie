@@ -13,7 +13,7 @@ Cross-platform (Android/iOS/web) note-taking app built with **Flutter**, replica
 - Run (Chrome, loads `.env`): `./scripts/run-chrome.sh` or `./scripts/run-chrome.ps1`
 - Run: `flutter run -d <device>` (Android device/emulator recommended for stylus).
 - Analyze: `flutter analyze`
-- Tests: `flutter test --exclude-tags=native-pdf` (364 tests, ~10s)
+- Tests: `flutter test --exclude-tags=native-pdf` (371 tests, ~14s)
 - Worker tests: `cd worker && npm test` (vitest; billing, AI gateway, account
   deletion, CORS, wrangler config)
   - The flag skips `test/pdf_page_text_test.dart`, tagged `native-pdf` because

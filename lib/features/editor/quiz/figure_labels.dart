@@ -97,7 +97,9 @@ List<FigureLabel> harvestFigureLabels(
   /// heuristics designed to reject the slide it sits on.
   bool assumeFigure = false,
 }) {
-  final candidates = [for (final line in lines) if (isLabelLike(line)) line];
+  final candidates = _dropWrappedProse(
+    [for (final line in lines) if (isLabelLike(line)) line],
+  );
   if (candidates.length < (assumeFigure ? 2 : _minLabelsPerFigure)) {
     return const [];
   }
@@ -156,6 +158,73 @@ List<FigureLabel> harvestFigureLabels(
 
   return _toLabels(candidates, maxLabels);
 }
+
+/// Drops lines that are mid-sentence wrapping in a narrow column.
+///
+/// [isLabelLike] judges a line on its own, and in a two- or three-column
+/// textbook a wrapped fragment looks exactly like a label: a few words, no
+/// terminal punctuation, and narrower than the width limit, because the limit
+/// was set for a full-width page. That is how a summary panel's prose became
+/// "What is labelled 7 on this figure?".
+///
+/// What gives it away is the company it keeps. Body copy runs as a stack of
+/// lines at one left margin, one line-height apart, all about as wide as each
+/// other. A figure's labels sit where the artwork puts them: they may share a
+/// margin, but they do not march down the page at paragraph leading with
+/// matched widths.
+List<PdfTextLine> _dropWrappedProse(List<PdfTextLine> candidates) {
+  if (candidates.length < _proseRun) return candidates;
+
+  final byMargin = <int, List<PdfTextLine>>{};
+  for (final line in candidates) {
+    byMargin.putIfAbsent((line.x * 100).round(), () => []).add(line);
+  }
+
+  final prose = <PdfTextLine>{};
+  for (final column in byMargin.values) {
+    if (column.length < _proseRun) continue;
+    column.sort((a, b) => a.y.compareTo(b.y));
+    var run = <PdfTextLine>[column.first];
+    for (var i = 1; i <= column.length; i++) {
+      final previous = run.last;
+      final line = i < column.length ? column[i] : null;
+      final continues = line != null &&
+          line.y - previous.y > 0 &&
+          line.y - previous.y <= previous.h * _proseLeading &&
+          _similarWidth(previous, line);
+      if (continues) {
+        run.add(line);
+        continue;
+      }
+      if (run.length >= _proseRun && run.first.w >= _minProseWidth) {
+        prose.addAll(run);
+      }
+      if (line != null) run = [line];
+    }
+  }
+  if (prose.isEmpty) return candidates;
+  return [for (final line in candidates) if (!prose.contains(line)) line];
+}
+
+bool _similarWidth(PdfTextLine a, PdfTextLine b) {
+  final wider = math.max(a.w, b.w);
+  if (wider <= 0) return false;
+  return (a.w - b.w).abs() / wider <= _proseWidthTolerance;
+}
+
+/// How many stacked lines make a paragraph rather than a coincidence.
+const int _proseRun = 3;
+
+/// Multiples of a line's own height that still count as paragraph leading.
+const double _proseLeading = 1.9;
+
+/// Below this a stack is a short label column, not body copy — "Aorta" over
+/// "Vena cava" is a legend, and legends label real figures.
+const double _minProseWidth = 0.1;
+
+/// How much two wrapped lines' widths may differ. Set copy is close to even;
+/// labels are as long as the part is named.
+const double _proseWidthTolerance = 0.35;
 
 List<FigureLabel> _toLabels(List<PdfTextLine> candidates, int maxLabels) {
   final seen = <String>{};
