@@ -16,6 +16,7 @@ import '../storage/asset_store.dart';
 import 'account_prefs.dart';
 import 'file_sync.dart';
 import 'remote_store.dart';
+import 'sync_cursor.dart';
 import 'sync_fields.dart';
 import 'sync_state.dart';
 import 'user_prefs_repository.dart';
@@ -38,10 +39,14 @@ class SyncEngine {
     FileSync? files,
     this.onStatus,
     Future<bool> Function()? isOnline,
+    SyncCursorStore? cursors,
   }) : _db = db,
        _remote = remote,
        _files = files,
-       _isOnline = isOnline;
+       _isOnline = isOnline,
+       _cursors = cursors,
+       _lastSyncedAt = cursors?.read(uid),
+       _restoredCursor = cursors?.read(uid) != null;
 
   /// Account this engine syncs for. Pulled documents are tagged with it so
   /// they stay hidden from other accounts on the same device.
@@ -56,7 +61,17 @@ class SyncEngine {
   final void Function(SyncStatus status)? onStatus;
   final Future<bool> Function()? _isOnline;
 
+  /// Remembers [_lastSyncedAt] across launches. Null means every run is a
+  /// full pull, which is the old behaviour and still the behaviour in tests
+  /// that do not care.
+  final SyncCursorStore? _cursors;
+
   DateTime? _lastSyncedAt;
+
+  /// True until the first run of this engine has checked that a cursor read
+  /// back from disk still describes this device. See [_localLooksEmpty].
+  bool _restoredCursor;
+
   bool _running = false;
 
   /// Pages whose ink was successfully pushed during the current [syncNow].
@@ -296,6 +311,20 @@ class SyncEngine {
     }
     _running = true;
     _inkPagesPushedThisRun.clear();
+    var pullEverything = full;
+    if (_restoredCursor) {
+      _restoredCursor = false;
+      // A cursor says "you already have everything up to here", and that is
+      // only true while the data it describes is still here. The web app's
+      // database lives in OPFS, which a browser may clear on its own while
+      // preferences survive — believing the cursor then would leave an empty
+      // library that never refills.
+      if (await _localLooksEmpty()) {
+        debugPrint('Sync cursor dropped: no local documents for $uid');
+        _lastSyncedAt = null;
+        pullEverything = true;
+      }
+    }
     if (_files != null && !_files.enabled) {
       debugPrint(
         'File sync disabled (empty NOTABLY_FILE_ENDPOINT) — '
@@ -309,9 +338,16 @@ class SyncEngine {
     // PDF import is the usual casualty.
     final startedAt = DateTime.now();
     try {
-      await _push(full: full);
-      final missingFiles = await _pull(full: full);
+      await _push(full: pullEverything);
+      final missingFiles = await _pull(full: pullEverything);
       _lastSyncedAt = startedAt;
+      // Only once the run really finished everything. An ink backlog that hit
+      // its per-run ceiling resumes from [_inkResumeCursor], which lives in
+      // memory only — persisting past it would strand the rest on the next
+      // launch, which is exactly the bug this cursor is meant to avoid.
+      if (_inkResumeCursor == null) {
+        await _cursors?.write(uid, startedAt);
+      }
       final pendingUploads = await _pendingFileUploadCount();
       final pendingDownloads = missingFiles.length;
       final pendingPages = await _pendingDirtyPageCount();
@@ -1014,6 +1050,18 @@ class SyncEngine {
   }
 
   // ---- Pull ----------------------------------------------------------------
+
+  /// Whether this device holds nothing for this account.
+  ///
+  /// Cheap: one row is enough to answer it, and it only runs on the first sync
+  /// after a launch that restored a cursor.
+  Future<bool> _localLooksEmpty() async {
+    final row = await (_db.select(_db.documents)
+          ..where((d) => d.ownerUid.equals(uid) | d.ownerUid.isNull())
+          ..limit(1))
+        .getSingleOrNull();
+    return row == null;
+  }
 
   Future<List<_MissingAsset>> _pull({bool full = false}) async {
     // Inclusive overlap: the cursor is a live DateTime while SQLite stores

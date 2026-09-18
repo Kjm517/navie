@@ -11,6 +11,7 @@ import '../network/network_status.dart';
 import '../storage/asset_store.dart';
 import 'file_sync.dart';
 import 'supabase_store.dart';
+import 'sync_cursor.dart';
 import 'sync_engine.dart';
 import 'sync_state.dart';
 
@@ -305,6 +306,9 @@ final syncEngineProvider = Provider<SyncEngine?>((ref) {
     uid: user.uid,
     files: ref.watch(fileSyncProvider),
     isOnline: isOnlineNow,
+    // Survives a reload: on the web a refresh is a cold start, and without a
+    // stored cursor every one of them pulled the whole account again.
+    cursors: PrefsSyncCursorStore(ref.watch(sharedPrefsProvider)),
     onStatus: (status) {
       Future.microtask(() {
         if (disposed) return;
