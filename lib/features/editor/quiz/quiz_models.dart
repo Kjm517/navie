@@ -594,6 +594,28 @@ class QuizHighlight {
   /// sits on one line in one column and must not be re-guessed.
   final bool precise;
 
+  /// The marker reduced to something that can point at one structure.
+  ///
+  /// A model asked for a box around a structure returns, often enough, the
+  /// shape of a line of text: the full width of a column and a few
+  /// millimetres tall. Ringed, that is a long capsule lying across the plate,
+  /// pointing at nothing — and the crop built around it swells until the
+  /// figure's own caption, which lists every answer, comes into view.
+  ///
+  /// Its centre is still usable information. The box is not.
+  QuizHighlight asStructureMarker() {
+    const maxSide = 0.22;
+    const maxAspect = 3.0;
+    final wide = w > maxSide;
+    final tall = h > maxSide;
+    final skewed = w > 0 && h > 0 && (w / h > maxAspect || h / w > maxAspect);
+    if (!wide && !tall && !skewed) return this;
+    const size = 0.055;
+    final left = (x + w / 2 - size / 2).clamp(0.0, 1.0 - size);
+    final top = (y + h / 2 - size / 2).clamp(0.0, 1.0 - size);
+    return QuizHighlight(x: left, y: top, w: size, h: size, precise: false);
+  }
+
   /// The same box grown about its centre until it is at least this big.
   ///
   /// A crop is meant to show a figure, and a tight one shows a detail with no

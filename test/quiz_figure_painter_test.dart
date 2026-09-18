@@ -100,4 +100,78 @@ void main() {
     // inside it.
     expect(luminanceAt(pixels, 100, 25, 24), greaterThan(200));
   });
+
+  group('the arrow on a model-written item', () {
+    /// These carry no figure — just a marker the model placed — and the marker
+    /// is the structure being named, so it must not be covered. It is pointed
+    /// at instead.
+    Future<ByteData> paintSpot(QuizHighlight spot, {Color? arrow}) async {
+      final image = await page();
+      addTearDown(image.dispose);
+      return render(
+        QuizFigurePainter(
+          image: image,
+          figure: null,
+          spot: spot,
+          marker: const Color(0xFFE0B341),
+          markerOn: const Color(0xFF1A1A1A),
+          coverColor: const Color(0xFFFFFFFF),
+          coverLine: const Color(0xFFDDDDDD),
+          arrowColor: arrow ?? const Color(0xFFD32F2F),
+        ),
+        const Size(200, 200),
+      );
+    }
+
+    bool hasColour(ByteData pixels, int width, Color wanted) {
+      for (var i = 0; i < pixels.lengthInBytes; i += 4) {
+        final r = pixels.getUint8(i);
+        final g = pixels.getUint8(i + 1);
+        final b = pixels.getUint8(i + 2);
+        if ((r - (wanted.r * 255).round()).abs() < 24 &&
+            (g - (wanted.g * 255).round()).abs() < 24 &&
+            (b - (wanted.b * 255).round()).abs() < 24) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    test('draws the arrow in the colour it was given', () async {
+      final pixels = await paintSpot(
+        const QuizHighlight(x: 0.20, y: 0.20, w: 0.06, h: 0.05),
+      );
+      expect(hasColour(pixels, 200, const Color(0xFFD32F2F)), isTrue);
+    });
+
+    test('switches to white when told the ground is dark', () async {
+      final pixels = await paintSpot(
+        const QuizHighlight(x: 0.20, y: 0.20, w: 0.06, h: 0.05),
+        arrow: const Color(0xFFFFFFFF),
+      );
+      expect(hasColour(pixels, 200, const Color(0xFFD32F2F)), isFalse);
+    });
+
+    test('a text-line marker is reduced instead of ringed as a long capsule',
+        () async {
+      // What the model actually returns often enough: a box the width of a
+      // column. Ringed, it was a capsule lying across the plate.
+      const lineShaped = QuizHighlight(x: 0.05, y: 0.42, w: 0.80, h: 0.02);
+      final reduced = lineShaped.asStructureMarker();
+      expect(reduced.w, lessThan(0.1));
+      expect(reduced.h, lessThan(0.1));
+      // Still where the model pointed.
+      expect(reduced.x + reduced.w / 2, closeTo(0.45, 0.001));
+      expect(reduced.y + reduced.h / 2, closeTo(0.43, 0.001));
+
+      // And it paints without the capsule: an arrow is drawn either way.
+      final pixels = await paintSpot(lineShaped);
+      expect(hasColour(pixels, 200, const Color(0xFFD32F2F)), isTrue);
+    });
+
+    test('a marker that is already tight is left exactly as it is', () {
+      const tight = QuizHighlight(x: 0.44, y: 0.31, w: 0.07, h: 0.06);
+      expect(tight.asStructureMarker(), same(tight));
+    });
+  });
 }

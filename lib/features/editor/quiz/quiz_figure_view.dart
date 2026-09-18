@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../app/design.dart';
 import '../../../core/db/database.dart';
 import '../providers.dart';
+import 'marker_colour.dart';
 import 'quiz_models.dart';
 
 /// The diagram an identification item is asking about, with the marker drawn
@@ -35,6 +36,7 @@ class QuizFigureView extends ConsumerStatefulWidget {
 class _QuizFigureViewState extends ConsumerState<QuizFigureView> {
   ui.Image? _image;
   bool _loading = true;
+  Color _arrow = const Color(kMarkerRed);
 
   @override
   void initState() {
@@ -91,6 +93,16 @@ class _QuizFigureViewState extends ConsumerState<QuizFigureView> {
       _image = image;
       _loading = false;
     });
+
+    // After the figure is on screen, not before: the colour only refines what
+    // is already visible, and a student should not wait on a second decode to
+    // see the plate.
+    final marked = widget.question.figure?.target ??
+        widget.question.highlight?.asStructureMarker();
+    if (image == null || marked == null) return;
+    final colour = await markerColourOnPage(image, marked);
+    if (!mounted) return;
+    setState(() => _arrow = Color(colour));
   }
 
   @override
@@ -129,6 +141,7 @@ class _QuizFigureViewState extends ConsumerState<QuizFigureView> {
                     markerOn: t.premiumOn,
                     coverColor: t.surface,
                     coverLine: t.line,
+                    arrowColor: _arrow,
                   ),
                   size: Size.infinite,
                 ),
@@ -150,6 +163,7 @@ class QuizFigurePainter extends CustomPainter {
     required this.markerOn,
     required this.coverColor,
     required this.coverLine,
+    this.arrowColor = const Color(0xFFD32F2F),
   });
 
   final ui.Image image;
@@ -165,6 +179,9 @@ class QuizFigurePainter extends CustomPainter {
   final Color coverColor;
   final Color coverLine;
 
+  /// Colour of the arrow, chosen against the pixels it will sit on.
+  final Color arrowColor;
+
   @override
   void paint(Canvas canvas, Size size) {
     final iw = image.width.toDouble();
@@ -176,7 +193,7 @@ class QuizFigurePainter extends CustomPainter {
       return;
     }
 
-    final hl = spot;
+    final hl = spot?.asStructureMarker();
 
     // Without a marker there is nothing to zoom to, so show the whole page.
     if (hl == null) {
@@ -224,21 +241,64 @@ class QuizFigurePainter extends CustomPainter {
 
     // Nothing is covered on this path: it draws a model-written item, where
     // the marker is the structure being asked about. Painting over it would
-    // hide the very thing the student has to name.
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(target, const Radius.circular(8)),
+    // hide the very thing the student has to name — so it is pointed at
+    // instead, the way a textbook's own leader lines do it.
+    _paintArrow(canvas, size, target.center);
+  }
+
+  /// Points at [tip] from whichever side has the most room.
+  ///
+  /// A ring says "somewhere in here" and grows vague as the box does. An arrow
+  /// says one place. It comes in from the side with more space so it flies
+  /// over the margin rather than across the structure being named.
+  void _paintArrow(Canvas canvas, Size size, Offset tip) {
+    final fromLeft = tip.dx > size.width / 2;
+    final length = math.min(size.width * 0.28, 120.0);
+    final gap = math.max(10.0, size.shortestSide * 0.04);
+    final start = Offset(
+      fromLeft ? tip.dx - length : tip.dx + length,
+      tip.dy,
+    );
+    final end = Offset(
+      fromLeft ? tip.dx - gap : tip.dx + gap,
+      tip.dy,
+    );
+
+    // A dark outline under the shaft, so the arrow reads on pale bone and on
+    // a dark micrograph alike without having to match either.
+    final outline = arrowColor.computeLuminance() > 0.5
+        ? const Color(0x99000000)
+        : const Color(0x55FFFFFF);
+    void shaft(Color color, double width) {
+      canvas.drawLine(
+        start,
+        end,
+        Paint()
+          ..color = color
+          ..strokeWidth = width
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+
+    shaft(outline, 7);
+    shaft(arrowColor, 4);
+
+    final head = math.max(11.0, size.shortestSide * 0.045);
+    final direction = fromLeft ? 1.0 : -1.0;
+    final path = Path()
+      ..moveTo(end.dx + direction * head * 0.9, end.dy)
+      ..lineTo(end.dx - direction * head * 0.25, end.dy - head * 0.62)
+      ..lineTo(end.dx - direction * head * 0.25, end.dy + head * 0.62)
+      ..close();
+    canvas.drawPath(
+      path,
       Paint()
+        ..color = outline
         ..style = PaintingStyle.stroke
         ..strokeWidth = 3
-        ..color = marker,
+        ..strokeJoin = StrokeJoin.round,
     );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(target.inflate(3), const Radius.circular(11)),
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.5
-        ..color = marker.withValues(alpha: 0.35),
-    );
+    canvas.drawPath(path, Paint()..color = arrowColor);
   }
 
   /// Draws the figure with every label covered and numbered.
@@ -380,6 +440,7 @@ class QuizFigurePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(QuizFigurePainter old) =>
+      old.arrowColor != arrowColor ||
       old.image != image ||
       old.spot != spot ||
       old.figure != figure ||
