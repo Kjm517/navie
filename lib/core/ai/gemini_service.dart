@@ -294,6 +294,7 @@ The student is shown the page image with a marker drawn on it and types what the
 - "acceptedAnswer" is the label a student would write: "Golgi apparatus", "mitochondrion", "left ventricle".
 - "choices" is [].
 - If a page has no figure worth labelling, write a different kind instead. Do not invent a marker position.
+- If the figure has a numbered key under it ("1 — cytolemma; 2 — pinocytotic vesicles"), make "acceptedAnswer" one of those entries copied EXACTLY. The app puts the marker on the number the book printed, so an answer that matches the key gets an exact marker and an answer that does not gets no picture at all.
 ${figureRegionHint(figureRegions)}''' : 'Do not emit identification.'}
 
 SOURCE QUOTE (this is what the student is shown)

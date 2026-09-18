@@ -271,26 +271,20 @@ class QuizSourceLocator {
   static bool _entryLine(PdfTextLine line) =>
       RegExp(r'\d{1,2}\s*[—–−-]\s*\w').hasMatch(line.text);
 
-  /// Makes a model-written identification item point at something real, or
-  /// throws it away.
+  /// Puts a model-written identification item onto a marker the book printed,
+  /// or takes its picture away.
   ///
-  /// A model reading a page image will place a marker in the wrong place
-  /// often enough to matter, and an identification question whose arrow is
-  /// wrong is worse than no question: the student learns the wrong structure
-  /// and the app looks confident about it. Three passes, in order of how much
-  /// they can be trusted:
+  /// The marker never comes from the model any more. Steering it towards the
+  /// figures, checking its box landed on one, reducing an oversized box to
+  /// its centre — each cut the failures down and none of them stopped an
+  /// arrow ending up on blank paper, because a model reading a page image is
+  /// guessing at coordinates and a drawn arrow makes a guess look certain.
   ///
-  /// 1. If the plate has a printed key and the model's answer is one of its
-  ///    entries, the marker moves onto that entry's callout number. The book
-  ///    placed it, not the model, so it is exact.
-  /// 2. Failing that, the marker is kept only if it lands inside a picture the
-  ///    pixel scan found — and the crop becomes that whole picture, because a
-  ///    tight crop around a marker shows a patch of flat colour.
-  /// 3. Otherwise the question goes. A page with no picture on it cannot have
-  ///    a marked structure, whatever the model wrote.
-  ///
-  /// Pages the harvest never reached are scanned here, so a page the model
-  /// claims a figure on is always checked against one.
+  /// So the answer is matched against the plate's printed key, and the marker
+  /// goes on that entry's callout number. Where there is no key, or the
+  /// answer is not in it, the question keeps its words and loses its picture
+  /// — unless the wording promises a marker, which cannot survive without
+  /// one.
   Future<List<QuizQuestion>> anchorIdentification(
     List<NotePage> pages,
     List<QuizQuestion> questions,
@@ -323,40 +317,36 @@ class QuizSourceLocator {
             await _figuresOn(page, lines, backgrounds);
         final boxes = [for (final r in pageRegions) r.box];
 
-        // The book's own key first: it placed the number, so it is exact.
+        // The only marker worth drawing is one the book placed. Everything
+        // else has been tried: telling the model where the figures are,
+        // checking its box lands on one, reducing an oversized box to its
+        // centre. It still points at blank paper, because a language model
+        // reading a page image is guessing at coordinates, and a confident
+        // arrow on a guess teaches the wrong structure.
         final anchored = calloutForAnswer(
           question.acceptedAnswer,
           lines,
           boxes,
         );
-        final loose = question.highlight?.asStructureMarker();
-        // A guessed marker is only trusted on a region that looks like
-        // artwork. Without that, a column of body text passes for a plate and
-        // the card shows a crop of prose with a ring on it.
-        final pictorial = [
-          for (final region in pageRegions)
-            if (region.inkRatio >= kPictorialInk) region.box,
-        ];
-        final marker = anchored ?? loose;
-        final region = anchored != null
-            ? _regionHolding(boxes, anchored)
-            : (loose == null ? null : _regionHolding(pictorial, loose));
+        final region =
+            anchored == null ? null : _regionHolding(boxes, anchored);
 
-        if (marker == null || region == null) {
-          // Nothing to point at. The question itself may still be a good one
-          // — "What are the central canals of compact bone called?" needs no
-          // picture — so it is kept without one, unless its wording promises
-          // a marker it no longer has.
+        if (anchored == null || region == null) {
+          // The question itself may still be a good one — "What are the
+          // central canals of compact bone called?" needs no picture — so it
+          // is kept without one, unless its wording promises a marker it no
+          // longer has.
           if (_promisesAMarker(question.prompt)) {
             debugPrint(
               'Dropping identification on page ${page.pageIndex + 1}: '
-              'nothing on that page to mark',
+              'nothing printed there to anchor "${question.acceptedAnswer}"',
             );
             continue;
           }
           out.add(question.copyWith(clearHighlight: true, clearFigure: true));
           continue;
         }
+        final marker = anchored;
 
         final crop = region.grownTo(kMinCropWidth, kMinCropHeight);
         out.add(
@@ -379,10 +369,6 @@ class QuizSourceLocator {
               ],
               targetIndex: 0,
               mark: marker,
-              // A ring belongs on a printed callout number. A structure
-              // nobody numbered gets an arrow, because a ring would have to
-              // enclose a guess at where the structure ends.
-              arrow: anchored == null,
             ),
           ),
         );
