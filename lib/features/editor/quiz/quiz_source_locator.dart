@@ -171,7 +171,8 @@ class QuizSourceLocator {
           if (legend.isNotEmpty) {
             final callouts = calloutsInside(region.box, lines);
             if (callouts.length >= 2) {
-              final crop = calloutRegion(region.box, callouts);
+              final crop = calloutRegion(region.box, callouts)
+                  .grownTo(kMinCropWidth, kMinCropHeight);
               final questions = identificationFromLegend(
                 page.pageIndex,
                 callouts,
@@ -198,6 +199,23 @@ class QuizSourceLocator {
               }
             }
           }
+          // Past here the question is built from words printed on the page,
+          // and the only thing saying those words label a picture is the
+          // region they sit in. So the region has to be one: a page of type
+          // that survived the finder's tests is exactly how "What is labelled
+          // 3?" ended up pointing at a table cell.
+          //
+          // The callout path above needs no such proof — a book that numbers
+          // a drawing and decodes the numbers underneath has already said
+          // there is a drawing.
+          if (region.inkRatio < kPictorialInk) {
+            debugPrint(
+              'Skipping labels on page ${page.pageIndex}: region is '
+              '${(region.inkRatio * 100).round()}% ink, too sparse to be art',
+            );
+            continue;
+          }
+
           // Only the lines inside the picture. The slide's title and bullets
           // sit outside it, so they cannot become answers.
           final inside = [
@@ -211,7 +229,7 @@ class QuizSourceLocator {
               page.pageIndex,
               labels,
               max: maxQuestions - out.length,
-              region: region.box,
+              region: region.box.grownTo(kMinCropWidth, kMinCropHeight),
             ),
           );
         }

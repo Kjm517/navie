@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:notably/features/editor/quiz/figure_finder.dart';
 import 'package:notably/features/editor/quiz/figure_labels.dart';
 import 'package:notably/features/editor/quiz/quiz_align.dart';
 import 'package:notably/features/editor/quiz/quiz_models.dart';
@@ -304,6 +305,36 @@ void main() {
       final labels = harvestFigureLabels(anatomyFigure());
       final questions = identificationFromLabels(0, labels);
       expect(questions.first.figure!.region.x, lessThan(0.12));
+    });
+  });
+
+  group('the crop a question shows', () {
+    test('a tight region is grown so the marker has context around it', () {
+      // The worst card this produced was a correct marker inside a crop the
+      // size of two table cells.
+      const sliver = QuizHighlight(x: 0.40, y: 0.50, w: 0.08, h: 0.04);
+      final grown = sliver.grownTo(kMinCropWidth, kMinCropHeight);
+      expect(grown.w, greaterThanOrEqualTo(kMinCropWidth));
+      expect(grown.h, greaterThanOrEqualTo(kMinCropHeight));
+      // Grown about the centre, so the marked thing stays where it was.
+      expect(grown.x + grown.w / 2, closeTo(0.44, 0.001));
+      expect(grown.y + grown.h / 2, closeTo(0.52, 0.001));
+    });
+
+    test('a figure that is already large is left alone', () {
+      const plate = QuizHighlight(x: 0.10, y: 0.10, w: 0.70, h: 0.60);
+      final grown = plate.grownTo(kMinCropWidth, kMinCropHeight);
+      expect(grown.w, plate.w);
+      expect(grown.h, plate.h);
+      expect(grown.x, closeTo(plate.x, 1e-9));
+    });
+
+    test('growing never runs off the page', () {
+      const corner = QuizHighlight(x: 0.95, y: 0.96, w: 0.04, h: 0.03);
+      final grown = corner.grownTo(kMinCropWidth, kMinCropHeight);
+      expect(grown.x + grown.w, lessThanOrEqualTo(1.0));
+      expect(grown.y + grown.h, lessThanOrEqualTo(1.0));
+      expect(grown.x, greaterThanOrEqualTo(0.0));
     });
   });
 

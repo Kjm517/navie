@@ -594,6 +594,26 @@ class QuizHighlight {
   /// sits on one line in one column and must not be re-guessed.
   final bool precise;
 
+  /// The same box grown about its centre until it is at least this big.
+  ///
+  /// A crop is meant to show a figure, and a tight one shows a detail with no
+  /// idea what it belongs to — the worst quiz card this app produced was a
+  /// correct marker inside a crop the size of two table cells. Growing about
+  /// the centre keeps the marked thing where the reader is already looking.
+  QuizHighlight grownTo(double minW, double minH) {
+    final width = math.min(math.max(w, minW), 1.0);
+    final height = math.min(math.max(h, minH), 1.0);
+    final left = (x + w / 2 - width / 2).clamp(0.0, 1.0 - width);
+    final top = (y + h / 2 - height / 2).clamp(0.0, 1.0 - height);
+    return QuizHighlight(
+      x: left,
+      y: top,
+      w: width,
+      h: height,
+      precise: precise,
+    );
+  }
+
   Map<String, dynamic> toJson() => {
         'x': x,
         'y': y,

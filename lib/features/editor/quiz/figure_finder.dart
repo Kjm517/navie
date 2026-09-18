@@ -20,6 +20,28 @@ import 'dart:typed_data';
 
 import 'quiz_models.dart';
 
+/// How much of a region must be inked before words printed inside it are
+/// treated as a diagram's labels.
+///
+/// This is a *positive* test, and the only one here: everything else rules
+/// things out. A table's rules or a panel's border can survive being ruled
+/// out and still be nothing but page furniture, and a question built on the
+/// words inside it points at a table cell. Real artwork — a plate, a
+/// micrograph, a coloured schematic — is inked several times over this.
+///
+/// It costs a sparse line drawing whose labels are printed on it. That is a
+/// real loss, and it is the right trade: a page that produces no question is
+/// forgettable, and one that asks about "vertebral artery" in a table is why
+/// this number exists.
+const double kPictorialInk = 0.08;
+
+/// Smallest crop a figure question may show, in page widths and heights.
+///
+/// A marker is only useful with enough around it to recognise. Cropping to
+/// the labels alone produced cards showing two table cells and a number.
+const double kMinCropWidth = 0.28;
+const double kMinCropHeight = 0.22;
+
 /// A picture found on the page.
 class FigureRegion {
   const FigureRegion({required this.box, required this.inkRatio});
