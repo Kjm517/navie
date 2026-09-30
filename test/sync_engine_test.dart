@@ -7,6 +7,7 @@ import 'package:notably/core/ink/ink_stroke.dart';
 import 'package:notably/core/models/enums.dart';
 import 'package:notably/core/models/image_element.dart';
 import 'package:notably/core/sync/remote_store.dart';
+import 'package:notably/core/sync/sync_cursor.dart';
 import 'package:notably/core/sync/sync_engine.dart';
 import 'package:notably/core/sync/sync_state.dart';
 import 'package:notably/features/editor/data/stroke_repository.dart';
@@ -30,6 +31,11 @@ class MemoryRemoteStore implements RemoteStore {
   /// as a number rather than as a slow app.
   int inkRequests = 0;
 
+  /// Every `since` the engine has asked documents for. Null means "give me
+  /// everything", which is what a launch should stop doing once it has synced
+  /// once.
+  final List<DateTime?> documentSince = [];
+
   List<RemoteRecord> _filter(
     Iterable<RemoteRecord> records,
     DateTime? since,
@@ -46,6 +52,7 @@ class MemoryRemoteStore implements RemoteStore {
   }) async {
     switch (collection) {
       case RemoteCollection.documents:
+        documentSince.add(since);
         return _filter(documents.values, since);
       case RemoteCollection.pages:
         return _filter(pages[parentId]?.values ?? const [], since);
@@ -928,4 +935,147 @@ void main() {
     expect(prefs!.payload, contains('sticker-1'));
     expect(prefs.payload, contains('5.5'));
   });
+
+  group('the cursor survives a relaunch', () {
+    /// On the web a refresh is a cold start: the engine is rebuilt from
+    /// nothing. Holding the cursor only in memory meant every reload asked the
+    /// cloud for the entire account again, which is what "it resyncs every
+    /// time I refresh" was.
+    SyncEngine relaunch(AppDatabase db, SyncCursorStore cursors) => SyncEngine(
+          db: db,
+          remote: cloud,
+          uid: 'user-1',
+          cursors: cursors,
+        );
+
+    Future<void> aDocumentExists(AppDatabase db) =>
+        db.into(db.documents).insert(DocumentsCompanion.insert(
+              id: 'doc-1',
+              type: DocumentType.notebook,
+              title: const Value('notes'),
+              ownerUid: const Value('user-1'),
+              dirty: const Value(true),
+            ));
+
+    test('the first launch asks for everything', () async {
+      final cursors = MemorySyncCursorStore();
+      await aDocumentExists(deviceA);
+      final first = relaunch(deviceA, cursors);
+      addTearDown(first.dispose);
+      await first.syncNow();
+      expect(cursors.read('user-1'), isNotNull);
+      expect(cloud.documentSince, [null]);
+    });
+
+    test('the next launch asks only for what changed', () async {
+      final cursors = MemorySyncCursorStore();
+      await aDocumentExists(deviceA);
+      final first = relaunch(deviceA, cursors);
+      addTearDown(first.dispose);
+      await first.syncNow();
+
+      cloud.documentSince.clear();
+      // A brand new engine over the same database and the same stored cursor:
+      // a page refresh, in other words.
+      final second = relaunch(deviceA, cursors);
+      addTearDown(second.dispose);
+      await second.syncNow();
+      expect(cloud.documentSince.single, isNotNull);
+    });
+
+    test('refresh still overrides it, because that is what refresh is for',
+        () async {
+      final cursors = MemorySyncCursorStore();
+      await aDocumentExists(deviceA);
+      final first = relaunch(deviceA, cursors);
+      addTearDown(first.dispose);
+      await first.syncNow();
+
+      cloud.documentSince.clear();
+      final second = relaunch(deviceA, cursors);
+      addTearDown(second.dispose);
+      await second.refreshNow();
+      expect(cloud.documentSince.single, isNull);
+    });
+
+    test('a cursor with no library behind it is not believed', () async {
+      // The browser can clear the database while preferences survive. Trusting
+      // the cursor then leaves an empty library that never refills.
+      final cursors = MemorySyncCursorStore();
+      await cursors.write('user-1', DateTime.now());
+      cloud.documents['doc-remote'] = RemoteRecord(
+        id: 'doc-remote',
+        data: {
+          'type': DocumentType.notebook.index,
+          'title': 'from the cloud',
+          'ownerUid': 'user-1',
+        },
+        updatedAt: DateTime.now().subtract(const Duration(days: 30)),
+      );
+
+      final engine = relaunch(deviceA, cursors);
+      addTearDown(engine.dispose);
+      await engine.syncNow();
+
+      expect(cloud.documentSince.first, isNull);
+      final restored = await deviceA.select(deviceA.documents).get();
+      expect(restored, hasLength(1));
+    });
+
+    test('nothing is stored when the sync failed', () async {
+      final cursors = MemorySyncCursorStore();
+      final engine = SyncEngine(
+        db: deviceA,
+        remote: cloud,
+        uid: 'user-1',
+        cursors: cursors,
+        isOnline: () async => false,
+      );
+      addTearDown(engine.dispose);
+      await engine.syncNow();
+      expect(cursors.read('user-1'), isNull);
+    });
+  });
+
+  test('an unfinished ink backlog does not advance the stored cursor',
+      () async {
+    // The ink pull stops after a fixed number of batches and resumes from a
+    // marker held in memory. Storing the cursor past that marker would strand
+    // the rest of the backlog on the next launch — the same class of bug this
+    // cursor exists to fix, pointed the other way.
+    final cursors = MemorySyncCursorStore();
+    final endless = _EndlessInkStore();
+    final engine = SyncEngine(
+      db: deviceA,
+      remote: endless,
+      uid: 'user-1',
+      cursors: cursors,
+    );
+    addTearDown(engine.dispose);
+
+    await engine.syncNow();
+    expect(cursors.read('user-1'), isNull);
+  });
+}
+
+/// A cloud whose ink backlog never runs out, so the pull always hits its
+/// per-run ceiling. The pages do not exist locally, so applying each one is a
+/// lookup and a return.
+class _EndlessInkStore extends MemoryRemoteStore {
+  var _tick = 0;
+
+  @override
+  Future<List<RemoteInk>> fetchInkChanged({
+    DateTime? since,
+    int limit = 50,
+  }) async {
+    return [
+      for (var i = 0; i < limit; i++)
+        RemoteInk(
+          pageId: 'page-${_tick++}',
+          bytes: Uint8List.fromList([1, 2, 3]),
+          updatedAt: DateTime(2024).add(Duration(seconds: _tick)),
+        ),
+    ];
+  }
 }

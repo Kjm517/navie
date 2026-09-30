@@ -30,6 +30,20 @@ class Page {
     }
   }
 
+  /// Draws a line of type: separate marks, the way glyphs actually sit.
+  ///
+  /// This matters for the detail test. A solid bar has edges only at its rim
+  /// and scores like a flat fill; real lettering puts an edge every few
+  /// pixels, which is why a block of text passes a test meant to find line
+  /// art. A fixture drawn as bars would quietly stop reproducing that.
+  void type(double x, double y, double w, double h,
+      {int r = 25, int g = 25, int b = 30}) {
+    final glyphWidth = w / 26;
+    for (var i = 0; i < 26; i += 2) {
+      fill(x + i * glyphWidth, y, glyphWidth, h, r: r, g: g, b: b);
+    }
+  }
+
   /// Fills a 0–1 rectangle with a colour.
   void fill(double x, double y, double w, double h,
       {int r = 40, int g = 40, int b = 40}) {
@@ -216,6 +230,152 @@ void main() {
       );
       expect(found, hasLength(1));
       expect(found.first.box.x, closeTo(0.25, 0.04));
+    });
+
+    test('a tinted panel of type is text, not a picture', () {
+      // The shape that produced an identification question about a paragraph:
+      // a ruled summary box on a pale fill, holding three columns of bullets.
+      // Erasing its type leaves the tint — large, contiguous — and the erased
+      // rectangles put edges everywhere, so size and detail both pass. What
+      // says "text" is that the type covers most of the box.
+      final page = Page(200, 260)
+        // A tint strong enough to read as something drawn — a paler one never
+        // reaches the ink threshold and was never the problem.
+        ..fill(0.06, 0.20, 0.88, 0.50, r: 210, g: 205, b: 240);
+      final lines = <QuizHighlight>[];
+      for (final x in [0.08, 0.38, 0.68]) {
+        for (var i = 0; i < 14; i++) {
+          final box =
+              QuizHighlight(x: x, y: 0.215 + i * 0.034, w: 0.26, h: 0.024);
+          lines.add(box);
+          page.type(box.x, box.y, box.w, box.h);
+        }
+      }
+      final type = lines;
+      expect(
+        findFigureRegions(
+          rgba: page.rgba,
+          width: page.width,
+          height: page.height,
+          textBoxes: type,
+        ),
+        isEmpty,
+      );
+    });
+
+    test('a plate with its caption underneath is still a picture', () {
+      // The counter-case: a real figure carries some type, and rejecting on
+      // any type at all would throw away every labelled diagram in the book.
+      final page = Page(160, 200)..drawing(0.10, 0.15, 0.75, 0.50);
+      final caption = const QuizHighlight(x: 0.10, y: 0.67, w: 0.70, h: 0.02);
+      page.type(caption.x, caption.y, caption.w, caption.h);
+      final found = findFigureRegions(
+        rgba: page.rgba,
+        width: page.width,
+        height: page.height,
+        textBoxes: [caption],
+      );
+      expect(found, hasLength(1));
+      expect(found.first.box.w, closeTo(0.75, 0.06));
+    });
+
+    test('a diagram carrying its own labels survives the text test', () {
+      // Labels sit *on* the artwork, so they count against its coverage. A
+      // dozen of them still comes nowhere near a column of prose.
+      final page = Page(160, 200)..drawing(0.10, 0.15, 0.78, 0.60);
+      final labels = <QuizHighlight>[];
+      for (var i = 0; i < 10; i++) {
+        final box = QuizHighlight(
+          x: 0.14 + (i % 3) * 0.24,
+          y: 0.20 + (i ~/ 3) * 0.13,
+          w: 0.12,
+          h: 0.018,
+        );
+        labels.add(box);
+        page.type(box.x, box.y, box.w, box.h);
+      }
+      expect(
+        findFigureRegions(
+          rgba: page.rgba,
+          width: page.width,
+          height: page.height,
+          textBoxes: labels,
+        ),
+        hasLength(1),
+      );
+    });
+
+    test('a ruled table of terms is not a picture', () {
+      // The anatomy-table case: a grid whose cells hold single terms. It
+      // defeats every earlier test — erase the words and the grid is
+      // contiguous, has an edge at every rule, and covers so little of the box
+      // that the text test passes. What gives it away is that the ink *is*
+      // the rules.
+      final page = Page(200, 200);
+      final cells = <QuizHighlight>[];
+      const left = 0.10, top = 0.20, right = 0.90, bottom = 0.80;
+      for (final y in [0.20, 0.35, 0.50, 0.65, 0.80]) {
+        page.fill(left, y, right - left, 0.006, r: 20, g: 20, b: 20);
+      }
+      for (final x in [0.10, 0.37, 0.64, 0.90]) {
+        page.fill(x, top, 0.005, bottom - top, r: 20, g: 20, b: 20);
+      }
+      for (final x in [0.12, 0.39, 0.66]) {
+        for (final y in [0.24, 0.39, 0.54, 0.69]) {
+          final box = QuizHighlight(x: x, y: y, w: 0.20, h: 0.02);
+          cells.add(box);
+          page.type(box.x, box.y, box.w, box.h);
+        }
+      }
+      expect(
+        findFigureRegions(
+          rgba: page.rgba,
+          width: page.width,
+          height: page.height,
+          textBoxes: cells,
+        ),
+        isEmpty,
+      );
+    });
+
+    test('a photograph is not mistaken for ruling, though its rows are dense',
+        () {
+      // Every row of a photo is inked all the way across, exactly like a rule.
+      // Thickness is the difference: a rule is a few pixels, a photo is the
+      // whole box.
+      final page = Page(160, 160)..fill(0.15, 0.15, 0.65, 0.60, r: 90, g: 70, b: 60);
+      // Some texture, or it is a flat fill and the detail test rejects it.
+      for (var i = 0; i < 20; i++) {
+        page.fill(0.15 + i * 0.032, 0.15, 0.016, 0.60, r: 140, g: 110, b: 95);
+      }
+      expect(
+        findFigureRegions(
+          rgba: page.rgba,
+          width: page.width,
+          height: page.height,
+        ),
+        hasLength(1),
+      );
+    });
+
+    test('a framed diagram survives — a border is ruling, the drawing is not',
+        () {
+      final page = Page(160, 160)..drawing(0.12, 0.15, 0.70, 0.60);
+      // Draw a box around it, the way a textbook frames a plate.
+      page.fill(0.10, 0.13, 0.74, 0.006, r: 20, g: 20, b: 20);
+      page.fill(0.10, 0.77, 0.74, 0.006, r: 20, g: 20, b: 20);
+      page.fill(0.10, 0.13, 0.005, 0.64, r: 20, g: 20, b: 20);
+      page.fill(0.83, 0.13, 0.005, 0.64, r: 20, g: 20, b: 20);
+      final found = findFigureRegions(
+        rgba: page.rgba,
+        width: page.width,
+        height: page.height,
+      );
+      // The frame is its own component and is correctly read as ruling; what
+      // has to survive is the drawing inside it.
+      expect(found, hasLength(1));
+      expect(found.first.box.x, closeTo(0.12, 0.03));
+      expect(found.first.box.w, closeTo(0.70, 0.06));
     });
 
     test('returns the largest first and caps how many', () {

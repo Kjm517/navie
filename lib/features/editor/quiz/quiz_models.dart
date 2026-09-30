@@ -361,6 +361,16 @@ class QuizQuestion {
     );
   }
 
+  /// Whether this question has anything to show.
+  ///
+  /// Identification used to mean "render a figure" by kind alone, so a
+  /// question the app could not anchor to a picture still opened a viewer and
+  /// showed whatever happened to be at those coordinates — a column of body
+  /// text, in the worst cases. A question with nothing to point at is a
+  /// perfectly good exam question; it just does not come with a picture.
+  bool get showsFigure =>
+      kind == QuizKind.identification && (figure != null || highlight != null);
+
   QuizQuestion copyWith({
     List<String>? choices,
     int? correctIndex,
@@ -370,6 +380,10 @@ class QuizQuestion {
     QuizHighlight? highlight,
     bool clearHighlight = false,
     QuizAnswerLocation? location,
+    // Carried, not dropped: a copy of an identification question without its
+    // figure is a question with nothing to look at.
+    QuizFigure? figure,
+    bool clearFigure = false,
   }) =>
       QuizQuestion(
         kind: kind,
@@ -382,6 +396,7 @@ class QuizQuestion {
         sourceQuote: sourceQuote,
         highlight: clearHighlight ? null : (highlight ?? this.highlight),
         location: location ?? this.location,
+        figure: clearFigure ? null : (figure ?? this.figure),
       );
 }
 
@@ -488,6 +503,8 @@ class QuizFigure {
     required this.region,
     required this.erase,
     required this.targetIndex,
+    this.mark,
+    this.arrow = false,
   });
 
   /// The part of the page to show, in 0–1 page space.
@@ -499,14 +516,35 @@ class QuizFigure {
   /// Which of [erase] this question asks about; it gets the emphasised marker.
   final int targetIndex;
 
-  /// The box being asked about, or null if the index is out of range.
+  /// A box to ring rather than cover, for a figure the book already numbered.
+  ///
+  /// The two paths are opposites. Where a diagram prints its parts' names, the
+  /// names have to be hidden or the question answers itself. Where it prints
+  /// callout numbers and decodes them in a caption, the number is the question:
+  /// covering it would leave a student staring at an unmarked drawing.
+  final QuizHighlight? mark;
+
+  /// Point at [mark] with an arrow rather than ringing it.
+  ///
+  /// A ring is right for a callout number the book printed: it is tight, and
+  /// the number inside it is the question. An arrow is right for a structure
+  /// nobody numbered, where a ring would have to be drawn around a guess at
+  /// the structure's extent.
+  final bool arrow;
+
+  /// The box being asked about — the ringed callout, or the covered label.
   QuizHighlight? get target =>
-      targetIndex >= 0 && targetIndex < erase.length ? erase[targetIndex] : null;
+      mark ??
+      (targetIndex >= 0 && targetIndex < erase.length
+          ? erase[targetIndex]
+          : null);
 
   Map<String, dynamic> toJson() => {
         'region': region.toJson(),
         'erase': [for (final box in erase) box.toJson()],
         'targetIndex': targetIndex,
+        if (mark != null) 'mark': mark!.toJson(),
+        if (arrow) 'arrow': true,
       };
 
   /// Reads a region without the area cap [QuizHighlight.tryParse] applies.
@@ -549,12 +587,17 @@ class QuizFigure {
         if (box != null) boxes.add(box);
       }
     }
-    if (boxes.isEmpty) return null;
+    final mark = QuizHighlight.tryParse(raw['mark']);
+    // One or the other has to be there: a figure with nothing covered and
+    // nothing ringed is a picture with no question attached to it.
+    if (boxes.isEmpty && mark == null) return null;
     final index = (raw['targetIndex'] as num?)?.toInt() ?? 0;
     return QuizFigure(
       region: region,
       erase: boxes,
-      targetIndex: index.clamp(0, boxes.length - 1),
+      targetIndex: boxes.isEmpty ? 0 : index.clamp(0, boxes.length - 1),
+      mark: mark,
+      arrow: raw['arrow'] == true,
     );
   }
 }
@@ -576,6 +619,48 @@ class QuizHighlight {
   /// True when the box came from the PDF's own text geometry, so it already
   /// sits on one line in one column and must not be re-guessed.
   final bool precise;
+
+  /// The marker reduced to something that can point at one structure.
+  ///
+  /// A model asked for a box around a structure returns, often enough, the
+  /// shape of a line of text: the full width of a column and a few
+  /// millimetres tall. Ringed, that is a long capsule lying across the plate,
+  /// pointing at nothing — and the crop built around it swells until the
+  /// figure's own caption, which lists every answer, comes into view.
+  ///
+  /// Its centre is still usable information. The box is not.
+  QuizHighlight asStructureMarker() {
+    const maxSide = 0.22;
+    const maxAspect = 3.0;
+    final wide = w > maxSide;
+    final tall = h > maxSide;
+    final skewed = w > 0 && h > 0 && (w / h > maxAspect || h / w > maxAspect);
+    if (!wide && !tall && !skewed) return this;
+    const size = 0.055;
+    final left = (x + w / 2 - size / 2).clamp(0.0, 1.0 - size);
+    final top = (y + h / 2 - size / 2).clamp(0.0, 1.0 - size);
+    return QuizHighlight(x: left, y: top, w: size, h: size, precise: false);
+  }
+
+  /// The same box grown about its centre until it is at least this big.
+  ///
+  /// A crop is meant to show a figure, and a tight one shows a detail with no
+  /// idea what it belongs to — the worst quiz card this app produced was a
+  /// correct marker inside a crop the size of two table cells. Growing about
+  /// the centre keeps the marked thing where the reader is already looking.
+  QuizHighlight grownTo(double minW, double minH) {
+    final width = math.min(math.max(w, minW), 1.0);
+    final height = math.min(math.max(h, minH), 1.0);
+    final left = (x + w / 2 - width / 2).clamp(0.0, 1.0 - width);
+    final top = (y + h / 2 - height / 2).clamp(0.0, 1.0 - height);
+    return QuizHighlight(
+      x: left,
+      y: top,
+      w: width,
+      h: height,
+      precise: precise,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'x': x,

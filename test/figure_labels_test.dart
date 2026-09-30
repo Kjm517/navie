@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:notably/features/editor/quiz/figure_finder.dart';
 import 'package:notably/features/editor/quiz/figure_labels.dart';
 import 'package:notably/features/editor/quiz/quiz_align.dart';
 import 'package:notably/features/editor/quiz/quiz_models.dart';
@@ -304,6 +305,98 @@ void main() {
       final labels = harvestFigureLabels(anatomyFigure());
       final questions = identificationFromLabels(0, labels);
       expect(questions.first.figure!.region.x, lessThan(0.12));
+    });
+  });
+
+  group('the crop a question shows', () {
+    test('a tight region is grown so the marker has context around it', () {
+      // The worst card this produced was a correct marker inside a crop the
+      // size of two table cells.
+      const sliver = QuizHighlight(x: 0.40, y: 0.50, w: 0.08, h: 0.04);
+      final grown = sliver.grownTo(kMinCropWidth, kMinCropHeight);
+      expect(grown.w, greaterThanOrEqualTo(kMinCropWidth));
+      expect(grown.h, greaterThanOrEqualTo(kMinCropHeight));
+      // Grown about the centre, so the marked thing stays where it was.
+      expect(grown.x + grown.w / 2, closeTo(0.44, 0.001));
+      expect(grown.y + grown.h / 2, closeTo(0.52, 0.001));
+    });
+
+    test('a figure that is already large is left alone', () {
+      const plate = QuizHighlight(x: 0.10, y: 0.10, w: 0.70, h: 0.60);
+      final grown = plate.grownTo(kMinCropWidth, kMinCropHeight);
+      expect(grown.w, plate.w);
+      expect(grown.h, plate.h);
+      expect(grown.x, closeTo(plate.x, 1e-9));
+    });
+
+    test('growing never runs off the page', () {
+      const corner = QuizHighlight(x: 0.95, y: 0.96, w: 0.04, h: 0.03);
+      final grown = corner.grownTo(kMinCropWidth, kMinCropHeight);
+      expect(grown.x + grown.w, lessThanOrEqualTo(1.0));
+      expect(grown.y + grown.h, lessThanOrEqualTo(1.0));
+      expect(grown.x, greaterThanOrEqualTo(0.0));
+    });
+  });
+
+  group('a page of prose is not a figure', () {
+    /// A textbook's tinted "short view summary" panel: three narrow columns of
+    /// bulleted prose. Every wrapped fragment passes [isLabelLike] on its own
+    /// — a few words, no full stop, and narrower than a full-width line — so
+    /// this is the shape that produced "What is labelled 7 on this figure?"
+    /// over a paragraph about antibiotic therapy.
+    List<PdfTextLine> summaryPanel() {
+      final out = <PdfTextLine>[];
+      const columns = [0.10, 0.38, 0.66];
+      const wrapped = [
+        'Prosthetic valve endocarditis',
+        'potentially life-threatening',
+        'involves a valve prosthesis',
+        'uncommon but well-recognised',
+        'complication of valve repair',
+        'associated PVE is increasing',
+      ];
+      for (final x in columns) {
+        for (var i = 0; i < wrapped.length; i++) {
+          out.add(PdfTextLine(
+            text: wrapped[i],
+            x: x,
+            y: 0.30 + i * 0.022,
+            w: 0.24,
+            h: 0.014,
+          ));
+        }
+      }
+      return out;
+    }
+
+    test('wrapped column text is not harvested, even inside a found region',
+        () {
+      // assumeFigure is the pixel scanner saying "there is something here".
+      // It can say that about a tinted panel, so the text still has to be
+      // judged on its own terms.
+      expect(harvestFigureLabels(summaryPanel(), assumeFigure: true), isEmpty);
+    });
+
+    test('and is rejected without the pixels too', () {
+      expect(harvestFigureLabels(summaryPanel()), isEmpty);
+    });
+
+    test('a legend beside a plate still counts — short stacked words are real '
+        'labels', () {
+      final legend = [
+        line('Aorta', 0.72, 0.30, w: 0.06),
+        line('Vena cava', 0.72, 0.36, w: 0.09),
+        line('Left atrium', 0.72, 0.42, w: 0.10),
+        line('Mitral valve', 0.72, 0.48, w: 0.11),
+      ];
+      expect(
+        harvestFigureLabels(legend, assumeFigure: true),
+        hasLength(4),
+      );
+    });
+
+    test('labels scattered over a drawing are untouched', () {
+      expect(harvestFigureLabels(anatomyFigure()), hasLength(6));
     });
   });
 

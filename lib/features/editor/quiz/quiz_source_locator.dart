@@ -16,6 +16,7 @@ import 'dart:ui' as ui;
 import '../pages/page_background_service.dart';
 import 'figure_finder.dart';
 import 'figure_labels.dart';
+import 'figure_legend.dart';
 import 'figure_pixels.dart';
 import 'quiz_models.dart';
 import 'quiz_quality.dart';
@@ -75,13 +76,29 @@ class FigureHarvest {
     required this.pagesRead,
     required this.pagesWithText,
     this.pagesWithFigure = 0,
+    this.figureRegions = const {},
   });
 
   const FigureHarvest.empty()
       : questions = const [],
         pagesRead = 0,
         pagesWithText = 0,
-        pagesWithFigure = 0;
+        pagesWithFigure = 0,
+        figureRegions = const {};
+
+  /// Where the pictures are, per page index — including pages that were
+  /// scanned and turned out to have none, which is why an empty list is not
+  /// the same as a missing key.
+  ///
+  /// Handed to the model so it knows where it may place a marker, and used
+  /// again afterwards to check that it did.
+  final Map<int, List<FigureRegion>> figureRegions;
+
+  /// The same thing as plain boxes, for the callers that only need geometry.
+  Map<int, List<QuizHighlight>> get figureBoxes => {
+        for (final entry in figureRegions.entries)
+          entry.key: [for (final region in entry.value) region.box],
+      };
 
   final List<QuizQuestion> questions;
   final int pagesRead;
@@ -141,6 +158,7 @@ class QuizSourceLocator {
     if (pages.isEmpty) return const FigureHarvest.empty();
     final reader = _acquireReader();
     final out = <QuizQuestion>[];
+    final regionsByPage = <int, List<FigureRegion>>{};
     var pagesWithText = 0;
     var pagesWithFigure = 0;
     try {
@@ -157,11 +175,67 @@ class QuizSourceLocator {
         // way round meant a slide's bullets decided there was no figure, and
         // the diagram sitting next to them was never even examined.
         final regions = await _figuresOn(page, lines, backgrounds);
+        // Recorded before the early return: "scanned, found nothing" is the
+        // useful half of this map.
+        regionsByPage[page.pageIndex] = regions;
         if (regions.isEmpty) continue;
         pagesWithFigure++;
 
+        // A key under the plate is the better source when there is one: the
+        // book has already written the question and the answer, and the
+        // callout numbers are printed where a marker would have to go.
+        final legend = parseFigureLegend(lines);
+
         for (final region in regions) {
           if (out.length >= maxQuestions) break;
+          if (legend.isNotEmpty) {
+            final callouts = calloutsInside(region.box, lines);
+            if (callouts.length >= 2) {
+              final crop = calloutRegion(region.box, callouts)
+                  .grownTo(kMinCropWidth, kMinCropHeight);
+              final questions = identificationFromLegend(
+                page.pageIndex,
+                callouts,
+                legend,
+                region: crop,
+                // The key gives every answer away, so any of it inside the
+                // crop is covered.
+                hide: [
+                  for (final line in lines)
+                    if (_entryLine(line) && _within(crop, line, slack: 0))
+                      QuizHighlight(
+                        x: line.x,
+                        y: line.y,
+                        w: line.w,
+                        h: line.h,
+                        precise: true,
+                      ),
+                ],
+                max: maxQuestions - out.length,
+              );
+              if (questions.isNotEmpty) {
+                out.addAll(questions);
+                continue;
+              }
+            }
+          }
+          // Past here the question is built from words printed on the page,
+          // and the only thing saying those words label a picture is the
+          // region they sit in. So the region has to be one: a page of type
+          // that survived the finder's tests is exactly how "What is labelled
+          // 3?" ended up pointing at a table cell.
+          //
+          // The callout path above needs no such proof — a book that numbers
+          // a drawing and decodes the numbers underneath has already said
+          // there is a drawing.
+          if (region.inkRatio < kPictorialInk) {
+            debugPrint(
+              'Skipping labels on page ${page.pageIndex}: region is '
+              '${(region.inkRatio * 100).round()}% ink, too sparse to be art',
+            );
+            continue;
+          }
+
           // Only the lines inside the picture. The slide's title and bullets
           // sit outside it, so they cannot become answers.
           final inside = [
@@ -175,7 +249,7 @@ class QuizSourceLocator {
               page.pageIndex,
               labels,
               max: maxQuestions - out.length,
-              region: region.box,
+              region: region.box.grownTo(kMinCropWidth, kMinCropHeight),
             ),
           );
         }
@@ -188,7 +262,154 @@ class QuizSourceLocator {
       pagesRead: pages.length,
       pagesWithText: pagesWithText,
       pagesWithFigure: pagesWithFigure,
+      figureRegions: regionsByPage,
     );
+  }
+
+  /// True when a line reads like one line of a figure's key, so it has to be
+  /// covered if it shows inside the crop.
+  static bool _entryLine(PdfTextLine line) =>
+      RegExp(r'\d{1,2}\s*[—–−-]\s*\w').hasMatch(line.text);
+
+  /// Puts a model-written identification item onto a marker the book printed,
+  /// or takes its picture away.
+  ///
+  /// The marker never comes from the model any more. Steering it towards the
+  /// figures, checking its box landed on one, reducing an oversized box to
+  /// its centre — each cut the failures down and none of them stopped an
+  /// arrow ending up on blank paper, because a model reading a page image is
+  /// guessing at coordinates and a drawn arrow makes a guess look certain.
+  ///
+  /// So the answer is matched against the plate's printed key, and the marker
+  /// goes on that entry's callout number. Where there is no key, or the
+  /// answer is not in it, the question keeps its words and loses its picture
+  /// — unless the wording promises a marker, which cannot survive without
+  /// one.
+  Future<List<QuizQuestion>> anchorIdentification(
+    List<NotePage> pages,
+    List<QuizQuestion> questions,
+    Map<int, List<FigureRegion>> regions, {
+    PageBackgroundService? backgrounds,
+  }) async {
+    if (questions.isEmpty) return questions;
+    final byIndex = {for (final page in pages) page.pageIndex: page};
+    final reader = _acquireReader();
+    final lineCache = <int, List<PdfTextLine>>{};
+    final regionCache = {
+      for (final entry in regions.entries) entry.key: entry.value,
+    };
+    try {
+      final out = <QuizQuestion>[];
+      for (final question in questions) {
+        if (question.kind != QuizKind.identification ||
+            question.figure != null) {
+          out.add(question);
+          continue;
+        }
+        final page = byIndex[question.pageIndex];
+        if (page == null) {
+          out.add(question);
+          continue;
+        }
+        final lines =
+            lineCache[question.pageIndex] ??= await reader.lines(page);
+        final pageRegions = regionCache[question.pageIndex] ??=
+            await _figuresOn(page, lines, backgrounds);
+        final boxes = [for (final r in pageRegions) r.box];
+
+        // The only marker worth drawing is one the book placed. Everything
+        // else has been tried: telling the model where the figures are,
+        // checking its box lands on one, reducing an oversized box to its
+        // centre. It still points at blank paper, because a language model
+        // reading a page image is guessing at coordinates, and a confident
+        // arrow on a guess teaches the wrong structure.
+        final anchored = calloutForAnswer(
+          question.acceptedAnswer,
+          lines,
+          boxes,
+        );
+        final region =
+            anchored == null ? null : _regionHolding(boxes, anchored);
+
+        if (anchored == null || region == null) {
+          // The question itself may still be a good one — "What are the
+          // central canals of compact bone called?" needs no picture — so it
+          // is kept without one, unless its wording promises a marker it no
+          // longer has.
+          if (_promisesAMarker(question.prompt)) {
+            debugPrint(
+              'Dropping identification on page ${page.pageIndex + 1}: '
+              'nothing printed there to anchor "${question.acceptedAnswer}"',
+            );
+            continue;
+          }
+          out.add(question.copyWith(clearHighlight: true, clearFigure: true));
+          continue;
+        }
+        final marker = anchored;
+
+        final crop = region.grownTo(kMinCropWidth, kMinCropHeight);
+        out.add(
+          question.copyWith(
+            highlight: marker,
+            figure: QuizFigure(
+              region: crop,
+              // The key names every structure on the plate. Showing the whole
+              // figure means showing what sits under it.
+              erase: [
+                for (final line in lines)
+                  if (_entryLine(line) && _within(crop, line, slack: 0))
+                    QuizHighlight(
+                      x: line.x,
+                      y: line.y,
+                      w: line.w,
+                      h: line.h,
+                      precise: true,
+                    ),
+              ],
+              targetIndex: 0,
+              mark: marker,
+            ),
+          ),
+        );
+      }
+      return out;
+    } catch (e) {
+      debugPrint('Could not anchor identification questions: $e');
+      return questions;
+    } finally {
+      _releaseReader();
+    }
+  }
+
+  /// True when the wording only makes sense with a marker on screen.
+  ///
+  /// "What is the marked structure?" cannot be asked without one; "What are
+  /// the central canals of compact bone called?" can.
+  static bool _promisesAMarker(String prompt) => RegExp(
+        r'\b(marked|labell?ed|indicated|circled|highlighted|arrow|'
+        r'shown here|in the (figure|diagram|image|picture))\b',
+        caseSensitive: false,
+      ).hasMatch(prompt);
+
+  /// The region [marker] sits in, or null when it sits in none of them.  /// The region [marker] sits in, or null when it sits in none of them.
+  static QuizHighlight? _regionHolding(
+    List<QuizHighlight>? regions,
+    QuizHighlight marker, {
+    double slack = 0.05,
+  }) {
+    if (regions == null) return null;
+    final cx = marker.x + marker.w / 2;
+    final cy = marker.y + marker.h / 2;
+    for (final region in regions) {
+      if (cx >= region.x - slack &&
+          cy >= region.y - slack &&
+          cx <= region.x + region.w + slack &&
+          cy <= region.y + region.h + slack) {
+        return region;
+      }
+    }
+    return null;
   }
 
   /// Whether a text line falls within [region], allowing a little overhang for

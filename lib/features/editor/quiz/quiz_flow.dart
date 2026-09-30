@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../app/design.dart';
 import '../../../app/page_routes.dart';
 import '../../../app/providers.dart';
+import '../../../core/ai/ai_gateway_client.dart';
 import '../../../core/ai/gemini_service.dart';
 import '../../../core/db/database.dart';
 import '../../../core/models/outline_entry.dart';
@@ -17,12 +18,14 @@ import '../../settings/entitlements.dart';
 import '../../settings/premium_plan_sheet.dart';
 import '../../settings/quiz_upgrade_sheet.dart';
 import '../pages/page_background_service.dart';
+import '../search/document_text_service.dart';
 import '../providers.dart';
 import 'quiz_align.dart';
 import 'quiz_generator.dart';
 import 'quiz_history.dart';
 import 'quiz_history_page.dart';
 import 'quiz_figure_view.dart';
+import 'figure_pages.dart';
 import 'quiz_models.dart';
 import 'quiz_queue.dart';
 import 'quiz_source_locator.dart';
@@ -211,7 +214,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       _progress = 0.06;
     });
     final service = ref.read(documentTextServiceProvider);
-    final pagesToExtract = _pagesToExtract();
+    final pagesToExtract = await _pagesToExtract(service);
     _sourcePages = pagesToExtract;
     await service.index(
       widget.documentId,
@@ -286,7 +289,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     }
     if (!mounted) return;
     setState(() {
-      _status = 'Asking Notably...';
+      _status = 'Asking Navie...';
       _progress = 0.88;
     });
     List<QuizQuestion> questions;
@@ -296,6 +299,10 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
         images: images,
         config: _config.copyWith(count: remaining),
         ai: ai,
+        // The pixel scan already answered "where are the pictures?" for this
+        // run. Telling the model is free, and checking it afterwards is what
+        // stops a marker landing on a paragraph.
+        figureRegions: harvest.figureBoxes,
       );
     } catch (e) {
       debugPrint('Gemini quiz failed: $e');
@@ -332,6 +339,16 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     }
     if (!mounted) return;
     await ref.read(quizQueueProvider.notifier).remove(widget.documentId);
+    if (!mounted) return;
+    // The model marks a structure but has no idea how much of the page to
+    // show. The app does — it found the figure — so the crop is fitted here
+    // rather than guessed outwards from the marker.
+    questions = await ref.read(quizSourceLocatorProvider).anchorIdentification(
+          selectedPages,
+          questions,
+          harvest.figureRegions,
+          backgrounds: backgrounds,
+        );
     if (!mounted) return;
     questions = [...harvested, ...questions];
     if (questions.isEmpty) {
@@ -443,13 +460,72 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
   /// Cap so a 25-question quiz doesn't extract a 900-page textbook first.
   static const _kQuizPageCap = 100;
 
-  Set<int> _pagesToExtract() {
+  /// How many pages' text to read when hunting for plates.
+  ///
+  /// Text extraction is cheap next to rendering — this is a search, and the
+  /// pages it finds are the ones that get rendered.
+  static const _kFigureSearchPages = 400;
+
+  /// Which pages this run will read.
+  ///
+  /// Over the cap the quiz has to sample, and an even spread is right for
+  /// prose and wrong for figures: every eighth page of an atlas is text, so
+  /// "All pages" found no diagrams in a book full of them while a hand-picked
+  /// range of the same book worked. Pages whose stored text announces a plate
+  /// go in first when the quiz wants identification.
+  Future<Set<int>> _pagesToExtract(DocumentTextService service) async {
     final filter = _config.source.pageFilter(
       outline: _outlineTree,
       pageCount: widget.pageCount,
     );
     final all = filter ?? {for (var i = 0; i < widget.pageCount; i++) i};
-    return samplePageIndices(all, _kQuizPageCap);
+    if (all.length <= _kQuizPageCap) return all;
+
+    final wantsFigures = _config.kinds.contains(QuizKind.identification);
+    var figurePages = const <int>{};
+    if (wantsFigures) {
+      try {
+        // Read the text of far more pages than the quiz will use, because
+        // captions are what say where the plates are and text costs a
+        // fraction of what rendering does. Without this the sample is blind:
+        // every ninth page of an atlas is prose, so "All pages" reported no
+        // diagrams in a book full of them. The text is stored, so the next
+        // quiz on this document skips straight past it.
+        if (mounted) {
+          setState(() {
+            _status = 'Looking for figures…';
+            _progress = 0.08;
+          });
+        }
+        final search = samplePageIndices(all, _kFigureSearchPages);
+        await service.index(
+          widget.documentId,
+          pageIndices: search,
+          onProgress: (p) {
+            if (mounted) {
+              setState(() => _progress = 0.08 + p * 0.10);
+            }
+          },
+        );
+        figurePages =
+            await service.figurePageCandidates(widget.documentId, all);
+        debugPrint(
+          'Figure search: ${figurePages.length} of ${search.length} pages '
+          'read look like plates',
+        );
+      } catch (e) {
+        // Only an optimisation; an even spread is still a valid sample.
+        debugPrint('Could not look for figure pages: $e');
+      }
+    }
+    return chooseQuizPages(
+      all: all,
+      cap: _kQuizPageCap,
+      figurePages: figurePages,
+      wantsIdentification: wantsFigures,
+      identificationOnly:
+          wantsFigures && _config.kinds.length == 1,
+    );
   }
 
   Future<List<QuizSourceImage>> _pageImagesForQuiz(
@@ -507,14 +583,27 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
 
   String _aiFailureMessage(Object error) {
     final raw = error.toString();
-    if (raw.contains('API key') || raw.contains('not configured')) {
+    final lower = raw.toLowerCase();
+    // With the gateway the key lives on the server, so "not configured" or
+    // "quota exhausted" in the message is the server saying every model it
+    // tried refused — nothing the user can fix by adding a key. Only a build
+    // that bundles its own key can act on that advice.
+    if (aiGatewayAvailable) {
+      if (lower.contains('not configured') ||
+          lower.contains('quota') ||
+          lower.contains('depleted') ||
+          lower.contains('every configured model') ||
+          lower.contains('resource exhausted') ||
+          raw.contains('HTTP 429')) {
+        return 'AI quizzes are temporarily unavailable. Try again later.';
+      }
+    } else if (raw.contains('API key') || raw.contains('not configured')) {
       return 'Add a Gemini API key to generate quizzes.';
     }
     if (isQuizNetworkError(error)) {
       return kNoWifiOrMobileData;
     }
-    if (raw.contains('HTTP 429') ||
-        raw.toLowerCase().contains('resource exhausted')) {
+    if (raw.contains('HTTP 429') || lower.contains('resource exhausted')) {
       return 'Gemini is busy. Try again in a moment.';
     }
     if (raw.contains('HTTP 404') ||
@@ -1191,7 +1280,7 @@ class _SetupView extends StatelessWidget {
             ),
             const SizedBox(height: 10),
             Text(
-              'Notably writes a practice exam for you',
+              'Navie writes a practice exam for you',
               style: TextStyle(
                 fontSize: 13.5,
                 height: 1.45,
@@ -1772,7 +1861,7 @@ class _TakingView extends StatelessWidget {
               ),
             ),
             SizedBox(height: tablet ? 22 : 18),
-            if (question.kind.needsFigure) ...[
+            if (question.showsFigure) ...[
               QuizFigureView(
                 documentId: documentId,
                 question: question,

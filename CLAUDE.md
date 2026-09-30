@@ -13,10 +13,15 @@ Cross-platform (Android/iOS/web) note-taking app built with **Flutter**, replica
 - Run (Chrome, loads `.env`): `./scripts/run-chrome.sh` or `./scripts/run-chrome.ps1`
 - Run: `flutter run -d <device>` (Android device/emulator recommended for stylus).
 - Analyze: `flutter analyze`
-- Tests: `flutter test test/core_logic_test.dart test/widget_test.dart test/editor_top_bar_test.dart test/billing_ladder_test.dart test/billing_pricing_test.dart test/entitlement_logic_test.dart test/paymongo_model_test.dart test/billing_ui_test.dart`
-- Worker tests: `cd worker && npm test` (vitest; billing grant/entitlement logic)
-  - `test/pdf_page_text_test.dart` is excluded: pdfrx's native engine never
-    loads under `flutter test`, so those four tests time out at 30s.
+- Tests: `flutter test --exclude-tags=native-pdf` (441 tests, ~16s)
+- Worker tests: `cd worker && npm test` (vitest; billing, AI gateway, account
+  deletion, CORS, wrangler config)
+  - The flag skips `test/pdf_page_text_test.dart`, tagged `native-pdf` because
+    pdfrx's native engine never loads under `flutter test` and those four tests
+    hang until they time out at 30s. Run them with `flutter drive` instead.
+  - Run the whole suite, not a hand-written list of files. This line used to
+    name eight files and had drifted to a quarter of the tests, so changes to
+    sync, outline extraction and quiz parsing were landing untested.
   - Note: DB-backed widget tests are NOT run under `flutter test` — `sqlite3_flutter_libs` (native) isn't available there and unsettled spinners hang `pumpAndSettle`. Keep tests either pure-Dart or DB-injected.
 - Web: use the Chrome script above so `--dart-define-from-file=.dart_defines.json` is always passed. `sqlite3.wasm` + `drift_worker.js` live in `web/`.
 

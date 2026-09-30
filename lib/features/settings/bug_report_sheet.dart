@@ -13,16 +13,27 @@ import '../../core/platform/pick_files.dart';
 
 enum BugCategory { crash, sync, annotation, aiQuiz, other }
 
+/// The one report form in the app.
+///
+/// It also serves people who are not signed in — someone stuck on the sign-in
+/// screen has the most to report and the least ability to. Signed out it posts
+/// to `POST /user/sign-in-report`, the Worker's only unauthenticated write,
+/// which means no attachments and a reply address they type themselves. The
+/// report still lands in the same admin Bug reports console.
 class BugReportSheet extends ConsumerStatefulWidget {
-  const BugReportSheet({super.key});
+  const BugReportSheet({super.key, this.initialEmail});
 
-  static Future<void> show(BuildContext context) {
+  /// Prefills the reply address when signed out, so someone who already typed
+  /// it on the sign-in screen does not type it twice.
+  final String? initialEmail;
+
+  static Future<void> show(BuildContext context, {String? initialEmail}) {
     return showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
       useSafeArea: true,
-      builder: (_) => const BugReportSheet(),
+      builder: (_) => BugReportSheet(initialEmail: initialEmail),
     );
   }
 
@@ -34,8 +45,14 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
   BugCategory _category = BugCategory.annotation;
   final _subject = TextEditingController();
   final _description = TextEditingController();
+  late final _replyEmail =
+      TextEditingController(text: widget.initialEmail ?? '');
   var _attachDiagnostics = true;
   var _busy = false;
+  /// Shown inside the sheet. A SnackBar cannot be used for anything that
+  /// happens while this is open: the sheet covers the bottom of the screen, so
+  /// the message renders behind it and the send looks like it did nothing.
+  String? _error;
   final _attachments = <PlatformFile>[];
   static const _maxAttachments = 5;
   static const _maxBytes = 25 * 1024 * 1024;
@@ -44,6 +61,7 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
   void dispose() {
     _subject.dispose();
     _description.dispose();
+    _replyEmail.dispose();
     super.dispose();
   }
 
@@ -78,22 +96,16 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
   Future<void> _send() async {
     final user = ref.read(authStateProvider).asData?.value;
     if (user == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Sign in to send a bug report to the admin console.'),
-        ),
-      );
+      await _sendSignedOut();
       return;
     }
 
     final subject = _subject.text.trim().isEmpty
-        ? 'Notably bug report'
+        ? 'Navie bug report'
         : _subject.text.trim();
     final description = _description.text.trim();
     if (description.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please describe what went wrong.')),
-      );
+      setState(() => _error = 'Please describe what went wrong.');
       return;
     }
 
@@ -105,7 +117,7 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
       ..writeln('Diagnostics: ${_attachDiagnostics ? 'yes' : 'no'}')
       ..writeln()
       ..writeln('—')
-      ..writeln('Notably · $_deviceLabel · ${user.email ?? user.uid}');
+      ..writeln('Navie · $_deviceLabel · ${user.email ?? user.uid}');
 
     final payload = <Map<String, String>>[];
     for (final f in _attachments.take(3)) {
@@ -124,7 +136,10 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
       });
     }
 
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
     final result = await UserTelemetry.submitBugReport(
       category: _category.name,
       subject: subject,
@@ -145,9 +160,50 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
       return;
     }
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(result.error ?? 'Could not send bug report.')),
+    setState(() => _error = result.error ?? 'Could not send bug report.');
+  }
+
+  /// Sends without a token, for someone who cannot get past sign-in.
+  ///
+  /// No attachments: uploading them needs a token too, and a route that takes
+  /// files from anyone at all is free storage for whoever finds it.
+  Future<void> _sendSignedOut() async {
+    final description = _description.text.trim();
+    if (description.isEmpty) {
+      setState(() => _error = 'Please describe what went wrong.');
+      return;
+    }
+
+    final subject = _subject.text.trim();
+    final body = StringBuffer()..writeln(description);
+    if (subject.isNotEmpty) {
+      body
+        ..writeln()
+        ..writeln('Summary: $subject');
+    }
+
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final result = await UserTelemetry.submitSignInReport(
+      description: body.toString(),
+      device: _deviceLabel,
+      email: _replyEmail.text,
     );
+    if (!mounted) return;
+    setState(() => _busy = false);
+
+    if (result.ok) {
+      Navigator.of(context).pop();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Report sent. We will look into it and get you in.'),
+        ),
+      );
+      return;
+    }
+    setState(() => _error = result.error ?? 'Could not send the report.');
   }
 
   static String _categoryLabel(BugCategory c) => switch (c) {
@@ -183,11 +239,27 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
               const SizedBox(height: 4),
               Text(
                 signedIn
-                    ? 'Reports go to the Notably admin console for the team to review.'
-                    : 'Sign in first so your report appears on the admin Bug reports page.',
+                    ? 'Reports go to the Navie admin console for the team to review.'
+                    : 'No sign-in needed. Tell us what happens and the exact '
+                        'message you see, and we will get you in.',
                 style: TextStyle(fontSize: 13, color: t.textMuted),
               ),
               const SizedBox(height: 18),
+              if (!signedIn) ...[
+                TextField(
+                  controller: _replyEmail,
+                  enabled: !_busy,
+                  keyboardType: TextInputType.emailAddress,
+                  autocorrect: false,
+                  decoration: const InputDecoration(
+                    labelText: 'Your email',
+                    hintText: 'So we can reply',
+                  ),
+                  textInputAction: TextInputAction.next,
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (signedIn) ...[
               Text('Category', style: AppTokens.sectionLabel(t.textFaint)),
               const SizedBox(height: 8),
               Wrap(
@@ -211,6 +283,7 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
                 }).toList(),
               ),
               const SizedBox(height: 16),
+              ],
               TextField(
                 controller: _subject,
                 enabled: !_busy,
@@ -233,6 +306,7 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
                 maxLines: 8,
               ),
               const SizedBox(height: 16),
+              if (signedIn) ...[
               Row(
                 children: [
                   Text('Attachments', style: AppTokens.sectionLabel(t.textFaint)),
@@ -284,6 +358,38 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
                 ],
               ),
               const SizedBox(height: 16),
+              ],
+              if (_error != null) ...[
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 11,
+                  ),
+                  decoration: BoxDecoration(
+                    color: t.fill,
+                    borderRadius: BorderRadius.circular(Radii.inner),
+                    border: Border.all(color: t.line),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.error_outline_rounded,
+                        size: 18,
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          _error!,
+                          style: TextStyle(fontSize: 13, color: t.text),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
               FilledButton.icon(
                 onPressed: _busy ? null : _send,
                 icon: _busy
@@ -293,7 +399,13 @@ class _BugReportSheetState extends ConsumerState<BugReportSheet> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.send_rounded),
-                label: Text(_busy ? 'Sending…' : 'Send to admin console'),
+                label: Text(
+                  _busy
+                      ? 'Sending…'
+                      : signedIn
+                          ? 'Send to admin console'
+                          : 'Send report',
+                ),
                 style: FilledButton.styleFrom(
                   minimumSize: const Size.fromHeight(52),
                   shape: RoundedRectangleBorder(

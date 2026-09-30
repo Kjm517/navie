@@ -20,6 +20,28 @@ import 'dart:typed_data';
 
 import 'quiz_models.dart';
 
+/// How much of a region must be inked before words printed inside it are
+/// treated as a diagram's labels.
+///
+/// This is a *positive* test, and the only one here: everything else rules
+/// things out. A table's rules or a panel's border can survive being ruled
+/// out and still be nothing but page furniture, and a question built on the
+/// words inside it points at a table cell. Real artwork — a plate, a
+/// micrograph, a coloured schematic — is inked several times over this.
+///
+/// It costs a sparse line drawing whose labels are printed on it. That is a
+/// real loss, and it is the right trade: a page that produces no question is
+/// forgettable, and one that asks about "vertebral artery" in a table is why
+/// this number exists.
+const double kPictorialInk = 0.08;
+
+/// Smallest crop a figure question may show, in page widths and heights.
+///
+/// A marker is only useful with enough around it to recognise. Cropping to
+/// the labels alone produced cards showing two table cells and a number.
+const double kMinCropWidth = 0.28;
+const double kMinCropHeight = 0.22;
+
 /// A picture found on the page.
 class FigureRegion {
   const FigureRegion({required this.box, required this.inkRatio});
@@ -47,6 +69,9 @@ class FigureFinderOptions {
     this.textPadding = 0.004,
     this.maxRegions = 4,
     this.minDetail = 0.06,
+    this.maxTextCoverage = 0.35,
+    this.maxRuleShare = 0.55,
+    this.maxGridInk = 0.15,
   });
 
   /// Smaller than this share of the page and it is a bullet or a logo.
@@ -73,6 +98,39 @@ class FigureFinderOptions {
   /// A diagram is full of boundaries. Counting neighbour-to-neighbour changes
   /// separates the two without knowing what either depicts.
   final double minDetail;
+
+  /// How much of a region may be covered by the page's own type before it is
+  /// a block of text rather than a picture.
+  ///
+  /// The case this exists for is a textbook's tinted summary panel: a ruled
+  /// box of bulleted prose on a pale fill. Erasing its type leaves the fill,
+  /// which is large and contiguous, and the erased rectangles themselves put
+  /// edges everywhere, so it passes both the size and the detail test. It is
+  /// still text. A labelled plate runs at a fraction of this; prose columns
+  /// run well above it.
+  final double maxTextCoverage;
+
+  /// How much of a region's remaining ink may lie in long thin straight runs
+  /// before it is a ruled table rather than a picture.
+  ///
+  /// A table of terms defeats every test above it: erase the words and what
+  /// is left is a grid, which is contiguous, has an edge at every rule, and
+  /// covers so little of the box that the text test passes comfortably. But
+  /// a table is *only* its rules, where a drawing's ink is the drawing.
+  ///
+  /// "Thin" is what keeps a photograph out of this: its rows are dense too,
+  /// but hundreds of them run together, and a rule is a few pixels tall.
+  final double maxRuleShare;
+
+  /// Only regions emptier than this are judged by [maxRuleShare].
+  ///
+  /// Hatching, a grid of leader lines, a bar chart's grille — line art is also
+  /// long thin straight runs, and the first version of this test threw all of
+  /// it away. What a table has and they do not is emptiness: its rules enclose
+  /// blank cells, so almost none of the box is inked. Dense line art is well
+  /// clear of this, and the ink floor below already rejects genuinely blank
+  /// regions, so the band this opens is narrow on purpose.
+  final double maxGridInk;
 }
 
 /// Finds pictures in an RGBA buffer, largest first.
@@ -92,7 +150,9 @@ List<FigureRegion> findFigureRegions({
 
   final background = _backgroundColour(rgba, width, height);
   final ink = _inkMask(rgba, width, height, background, options.inkThreshold);
-  _eraseText(ink, width, height, textBoxes, options.textPadding);
+  // Kept rather than discarded: the same pixels answer "was this a picture, or
+  // a page of type on a tint?" once a candidate region has been found.
+  final text = _eraseText(ink, width, height, textBoxes, options.textPadding);
 
   final components = _components(ink, width, height);
   final pageArea = width * height;
@@ -104,6 +164,12 @@ List<FigureRegion> findFigureRegions({
     if (ratio < options.minInkRatio) continue;
     final detail = _detailRatio(rgba, width, height, c, options.inkThreshold);
     if (detail < options.minDetail) continue;
+    if (_textCoverage(text, width, c) > options.maxTextCoverage) continue;
+    // An empty grid, and nearly all of its ink in the grid itself: a table.
+    if (ratio < options.maxGridInk &&
+        _ruleShare(ink, width, c) > options.maxRuleShare) {
+      continue;
+    }
     out.add(
       FigureRegion(
         box: QuizHighlight(
@@ -208,13 +274,15 @@ Uint8List _inkMask(
   return mask;
 }
 
-void _eraseText(
+/// Blanks the text boxes in [mask] and returns where they were.
+Uint8List _eraseText(
   Uint8List mask,
   int width,
   int height,
   List<QuizHighlight> boxes,
   double padding,
 ) {
+  final text = Uint8List(width * height);
   for (final box in boxes) {
     final left = ((box.x - padding) * width).floor().clamp(0, width - 1);
     final right =
@@ -226,9 +294,125 @@ void _eraseText(
       final row = y * width;
       for (var x = left; x <= right; x++) {
         mask[row + x] = 0;
+        text[row + x] = 1;
       }
     }
   }
+  return text;
+}
+
+/// Share of [c]'s ink that sits on long thin straight runs — table rules,
+/// cell borders, the frame around a box.
+///
+/// A run of dense rows only counts as ruling while it stays thin. That is the
+/// whole distinction between the border of a table and the body of a
+/// photograph, both of which are dense all the way across.
+double _ruleShare(Uint8List ink, int width, _Component c) {
+  final boxWidth = c.right - c.left + 1;
+  final boxHeight = c.bottom - c.top + 1;
+  if (boxWidth <= 2 || boxHeight <= 2) return 0;
+
+  final onRule = Uint8List(boxWidth * boxHeight);
+  var total = 0;
+
+  int rowInk(int y) {
+    var n = 0;
+    final row = y * width;
+    for (var x = c.left; x <= c.right; x++) {
+      if (ink[row + x] != 0) n++;
+    }
+    return n;
+  }
+
+  int columnInk(int x) {
+    var n = 0;
+    for (var y = c.top; y <= c.bottom; y++) {
+      if (ink[y * width + x] != 0) n++;
+    }
+    return n;
+  }
+
+  final maxRunHeight = math.max(2, (boxHeight * _maxRuleThickness).round());
+  final maxRunWidth = math.max(2, (boxWidth * _maxRuleThickness).round());
+
+  var runStart = -1;
+  for (var y = c.top; y <= c.bottom + 1; y++) {
+    final dense = y <= c.bottom && rowInk(y) >= boxWidth * _ruleDensity;
+    if (dense) {
+      if (runStart < 0) runStart = y;
+      continue;
+    }
+    if (runStart >= 0) {
+      if (y - runStart <= maxRunHeight) {
+        for (var ry = runStart; ry < y; ry++) {
+          final row = ry * width;
+          for (var x = c.left; x <= c.right; x++) {
+            if (ink[row + x] != 0) {
+              onRule[(ry - c.top) * boxWidth + (x - c.left)] = 1;
+            }
+          }
+        }
+      }
+      runStart = -1;
+    }
+  }
+
+  runStart = -1;
+  for (var x = c.left; x <= c.right + 1; x++) {
+    final dense = x <= c.right && columnInk(x) >= boxHeight * _ruleDensity;
+    if (dense) {
+      if (runStart < 0) runStart = x;
+      continue;
+    }
+    if (runStart >= 0) {
+      if (x - runStart <= maxRunWidth) {
+        for (var rx = runStart; rx < x; rx++) {
+          for (var y = c.top; y <= c.bottom; y++) {
+            if (ink[y * width + rx] != 0) {
+              onRule[(y - c.top) * boxWidth + (rx - c.left)] = 1;
+            }
+          }
+        }
+      }
+      runStart = -1;
+    }
+  }
+
+  for (var y = c.top; y <= c.bottom; y++) {
+    final row = y * width;
+    for (var x = c.left; x <= c.right; x++) {
+      if (ink[row + x] != 0) total++;
+    }
+  }
+  if (total == 0) return 0;
+
+  var ruled = 0;
+  for (final v in onRule) {
+    if (v != 0) ruled++;
+  }
+  return ruled / total;
+}
+
+/// How much of a line's span must be inked for it to be a rule rather than a
+/// row that happens to cross some artwork.
+const double _ruleDensity = 0.6;
+
+/// Thickest a dense run can be, as a share of the region, and still be ruling.
+const double _maxRuleThickness = 0.03;
+
+/// Share of [c]'s bounding box that the page's type covers.
+double _textCoverage(Uint8List text, int width, _Component c) {
+  final boxWidth = c.right - c.left + 1;
+  final boxHeight = c.bottom - c.top + 1;
+  if (boxWidth <= 0 || boxHeight <= 0) return 0;
+  var covered = 0;
+  for (var y = c.top; y <= c.bottom; y++) {
+    final row = y * width;
+    for (var x = c.left; x <= c.right; x++) {
+      if (text[row + x] != 0) covered++;
+    }
+  }
+  return covered / (boxWidth * boxHeight);
 }
 
 class _Component {
