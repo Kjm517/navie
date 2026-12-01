@@ -1,11 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
 
-  "//": "Flutter web cannot be built by Vercel's builders. This project is deployed manually from vercel_out/ (see scripts/build-web.sh). That directory is gitignored, so a git-triggered build from this repo publishes an EMPTY site over the real one. Disabling git deployments is what stops that.",
+  "//": "Flutter web cannot be built by Vercel's builders. This project is deployed manually from vercel_out/ (see scripts/build-web.sh). That directory is gitignored, so a git-triggered build from this repo publishes an EMPTY site over the real one. Disabling git deployments is what stops that -- false here covers every branch, so pull requests do not get a failing preview build either.",
 
   "git": {
-    "deploymentEnabled": {
-      "main": false
-    }
+    "deploymentEnabled": false
   }
 }
