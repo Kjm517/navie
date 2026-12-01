@@ -67,3 +67,6 @@ worker/node_modules/
 android/key.properties
 *.jks
 *.keystore
+
+# Wrangler local cache
+.wrangler/
