@@ -289,8 +289,9 @@ class _EmptyState extends StatelessWidget {
       icon: Icons.style_outlined,
       title: 'No decks yet',
       body:
-          'Create one and write the cards yourself. Generating a deck from a '
-          'notebook or PDF is wired up but has no button in the editor yet.',
+          'Open a notebook or PDF and choose "Make flashcards" from the ⋯ '
+          'menu to generate a deck from it, or create an empty one and write '
+          'the cards yourself.',
     );
   }
 }

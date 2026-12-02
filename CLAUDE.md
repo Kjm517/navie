@@ -113,4 +113,4 @@ Spaced repetition over decks generated from a document, or written by hand.
   confiscation, not as a trial ending.
 
 ## Milestones
-M0 scaffold ✓ · M1 library ✓ · M2 editor/paper/pages/margins (core done) · M3 ink engine (core done) · M4 selection & shapes · M5 text & images · M6 PDF · M7 export/share · M8 OCR search · M9 Neon sync · M10 settings/polish · M11 adjustable-margins feature handoff · M12 flashcards (core done; editor entry point pending).
+M0 scaffold ✓ · M1 library ✓ · M2 editor/paper/pages/margins (core done) · M3 ink engine (core done) · M4 selection & shapes · M5 text & images · M6 PDF · M7 export/share · M8 OCR search · M9 Neon sync · M10 settings/polish · M11 adjustable-margins feature handoff · M12 flashcards (done).

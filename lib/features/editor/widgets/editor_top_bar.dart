@@ -118,6 +118,7 @@ class EditorTopBar extends ConsumerWidget implements PreferredSizeWidget {
     required this.onOpenPageSettings,
     required this.onFind,
     required this.onQuiz,
+    this.onFlashcards,
     required this.onBack,
     required this.layout,
     this.readingMode = false,
@@ -146,6 +147,10 @@ class EditorTopBar extends ConsumerWidget implements PreferredSizeWidget {
 
   /// Opens the premium quiz-from-PDF flow (redesign §11).
   final VoidCallback onQuiz;
+
+  /// Opens the flashcard generator for this document. Optional so the bar
+  /// can still be built in tests without it.
+  final VoidCallback? onFlashcards;
   final VoidCallback onBack;
   final bool readingMode;
   final VoidCallback? onToggleReadingMode;
@@ -397,6 +402,7 @@ class EditorTopBar extends ConsumerWidget implements PreferredSizeWidget {
           onToggleReadingMode: onToggleReadingMode,
           onQuiz: onQuiz,
           quizLocked: quizLocked,
+          onFlashcards: onFlashcards,
         ),
       ] else ...[
         _BarIcon(
@@ -1487,6 +1493,7 @@ class _OverflowMenu extends StatelessWidget {
     this.onToggleSidebar,
     this.onQuiz,
     this.quizLocked = false,
+    this.onFlashcards,
     this.onMoreTools,
   });
 
@@ -1502,6 +1509,7 @@ class _OverflowMenu extends StatelessWidget {
   final VoidCallback? onToggleSidebar;
   final VoidCallback? onQuiz;
   final bool quizLocked;
+  final VoidCallback? onFlashcards;
   final VoidCallback? onMoreTools;
 
   @override
@@ -1527,6 +1535,8 @@ class _OverflowMenu extends StatelessWidget {
             onToggleReadingMode?.call();
           case 5:
             onQuiz?.call();
+          case 7:
+            onFlashcards?.call();
           case 6:
             onMoreTools?.call();
         }
@@ -1593,6 +1603,16 @@ class _OverflowMenu extends StatelessWidget {
                     ? 'Upgrade for more quizzes'
                     : 'Quiz from document',
               ),
+            ),
+          ),
+        if (onFlashcards != null)
+          PopupMenuItem(
+            value: 7,
+            child: const ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.style_rounded),
+              title: Text('Make flashcards'),
             ),
           ),
         if (onMoreTools != null)
