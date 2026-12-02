@@ -20,7 +20,7 @@ Cross-platform (Android/iOS/web) note-taking app built with **Flutter**, replica
 - Run (Chrome, loads `.env`): `./scripts/run-chrome.sh` or `./scripts/run-chrome.ps1`
 - Run: `flutter run -d <device>` (Android device/emulator recommended for stylus).
 - Analyze: `flutter analyze`
-- Tests: `flutter test test/core_logic_test.dart test/widget_test.dart test/editor_top_bar_test.dart test/neon_store_test.dart test/admin_session_test.dart test/billing_ladder_test.dart test/billing_pricing_test.dart test/entitlement_logic_test.dart test/paymongo_model_test.dart test/billing_ui_test.dart`
+- Tests: `flutter test test/core_logic_test.dart test/widget_test.dart test/editor_top_bar_test.dart test/neon_store_test.dart test/admin_session_test.dart test/billing_ladder_test.dart test/billing_pricing_test.dart test/entitlement_logic_test.dart test/paymongo_model_test.dart test/billing_ui_test.dart test/flashcards_srs_test.dart test/flashcards_repository_test.dart test/flashcard_generator_test.dart`
 - Worker tests: `cd worker && npm test` (vitest; billing grant/entitlement logic)
   - `test/pdf_page_text_test.dart` is excluded: pdfrx's native engine never
     loads under `flutter test`, so those four tests time out at 30s.
@@ -44,6 +44,7 @@ lib/
       pages/   PaperPainter (templates + margin guides)
       state/   EditorController (Notifier: tools, undo/redo, persistence)
       widgets/ toolbar, page settings + margins sheet, thumbnails drawer
+    flashcards/ decks, cards, SM-2 scheduling, AI deck generation
     settings/  theme mode
 ```
 
@@ -78,5 +79,38 @@ the feature is not worth a monthly bill.
 - **MarginSpec** (`core/models/margin_spec.dart`) is the extension point for the adjustable-margins feature: it's per-page (stored on `NotePages.marginSpec` as JSON), rendered by `PaperPainter`, and edited via `PageSettingsSheet` -> `EditorController.setMargins`.
 - Ink model: strokes store points as packed little-endian Float32 triples (x, y, pressure). Per-page in-memory strokes live in `EditorController`; undo/redo is per-page.
 
+## Flashcards (premium)
+
+Spaced repetition over decks generated from a document, or written by hand.
+
+- **SM-2 lives in `features/flashcards/srs.dart` as pure functions.** No drift,
+  no Riverpod, `now` injected. Scheduling is invisible until weeks later, so it
+  is pinned by `test/flashcards_srs_test.dart` rather than eyeballed. One
+  deliberate deviation from the paper: `again` makes a card due immediately
+  instead of in one day, so a failed card returns in the same sitting.
+- **SM-2 state is columns on `Flashcards`, not a separate review table.** A deck
+  belongs to one account, so there is no second learner whose schedule could
+  differ; keeping them on the row means a card and its schedule sync as one
+  record and cannot disagree.
+- **One sync record per card, never a blob on the deck.** A review touches one
+  card, and last-writer-wins on a whole-deck document would lose every answer
+  made on another device in the same evening.
+- **A review does not mark the deck dirty.** Nothing the deck tile displays
+  changes, and touching it would push a redundant deck record per card answered.
+- **Deletes are soft, like everywhere else here.** A hard delete leaves the
+  other device nothing to replicate, so the card reappears on the next pull.
+- **`cardCount` is stored; due counts are not.** "Due" is a function of the
+  clock and would be wrong by morning. The list computes it from one query for
+  all cards, not a count per tile.
+- **Generation reuses `/ai/generate`** with `operation: 'flashcards'` — no new
+  Worker route, so the budget ceiling, rate limit, response cache and usage
+  ledger all apply unchanged. Prompt building and parsing are pure functions:
+  the real failure is a model returning *almost* the right shape, and that is
+  only reproducible from a fixture.
+- **Gating is metered at every tier** (`canGenerateFlashcardDeck`), unlike
+  `canGenerateQuiz` which hard-stops free accounts at zero. Studying is never
+  gated — taking away cards someone has weeks of history on reads as
+  confiscation, not as a trial ending.
+
 ## Milestones
-M0 scaffold ✓ · M1 library ✓ · M2 editor/paper/pages/margins (core done) · M3 ink engine (core done) · M4 selection & shapes · M5 text & images · M6 PDF · M7 export/share · M8 OCR search · M9 Neon sync · M10 settings/polish · M11 adjustable-margins feature handoff.
+M0 scaffold ✓ · M1 library ✓ · M2 editor/paper/pages/margins (core done) · M3 ink engine (core done) · M4 selection & shapes · M5 text & images · M6 PDF · M7 export/share · M8 OCR search · M9 Neon sync · M10 settings/polish · M11 adjustable-margins feature handoff · M12 flashcards (core done; editor entry point pending).

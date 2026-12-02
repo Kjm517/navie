@@ -17,6 +17,8 @@ part 'database.g.dart';
     Assets,
     UserPrefs,
     QuizAttempts,
+    FlashcardDecks,
+    Flashcards,
   ],
 )
 class AppDatabase extends _$AppDatabase {
@@ -24,7 +26,7 @@ class AppDatabase extends _$AppDatabase {
       : super(executor ?? _openConnection());
 
   @override
-  int get schemaVersion => 16;
+  int get schemaVersion => 17;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -145,6 +147,10 @@ class AppDatabase extends _$AppDatabase {
           }
           if (from < 16) {
             await m.createTable(userPrefs);
+          }
+          if (from < 17) {
+            await m.createTable(flashcardDecks);
+            await m.createTable(flashcards);
           }
         },
         beforeOpen: (details) async {

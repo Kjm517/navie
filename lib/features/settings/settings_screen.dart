@@ -515,6 +515,23 @@ class _AiFeaturesCard extends ConsumerWidget {
                   : UnlockChip(onTap: () => PremiumPlanSheet.show(context)),
         ),
         SettingsRow(
+          icon: Icons.style_rounded,
+          title: 'Flashcards',
+          // Always reachable, unlike Quiz history. Studying is never gated —
+          // only making new decks is — so locking the door on cards the user
+          // already owns would read as confiscation, not as a trial ending.
+          //
+          // Deliberately no "N waiting" count here: that needs a stream over
+          // every card in every deck, and this row renders on a screen that
+          // otherwise touches the database only through completed futures.
+          // The count belongs on the decks screen, which is already paying
+          // for that query.
+          subtitle:
+              ent?.flashcardUsageLabel() ?? 'Spaced repetition from your notes',
+          trailing: Icon(Icons.chevron_right_rounded, color: t.textFaint),
+          onTap: () => context.push('/flashcards'),
+        ),
+        SettingsRow(
           icon: Icons.history_rounded,
           title: 'Quiz history',
           subtitle: hasPremiumFeatures

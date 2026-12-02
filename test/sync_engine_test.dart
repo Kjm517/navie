@@ -21,6 +21,8 @@ class MemoryRemoteStore implements RemoteStore {
   final Map<String, RemoteRecord> elements = {};
   final Map<String, RemoteRecord> assets = {};
   final Map<String, RemoteRecord> quizzes = {};
+  final Map<String, RemoteRecord> flashcardDecks = {};
+  final Map<String, RemoteRecord> flashcards = {};
   final Map<String, RemoteRecord> userPrefs = {};
   final Map<String, Uint8List> ink = {};
   final Map<String, String> inkRemoteKeys = {};
@@ -61,6 +63,10 @@ class MemoryRemoteStore implements RemoteStore {
         return _filter(assets.values, since);
       case RemoteCollection.userPrefs:
         return _filter(userPrefs.values, since);
+      case RemoteCollection.flashcardDecks:
+        return _filter(flashcardDecks.values, since);
+      case RemoteCollection.flashcards:
+        return _filter(flashcards.values, since);
     }
   }
 
@@ -84,6 +90,10 @@ class MemoryRemoteStore implements RemoteStore {
           assets[record.id] = record;
         case RemoteCollection.userPrefs:
           userPrefs[record.id] = record;
+        case RemoteCollection.flashcardDecks:
+          flashcardDecks[record.id] = record;
+        case RemoteCollection.flashcards:
+          flashcards[record.id] = record;
       }
     }
   }
@@ -180,6 +190,10 @@ class MemoryRemoteStore implements RemoteStore {
         return elements[id];
       case RemoteCollection.quizzes:
         return quizzes[id];
+      case RemoteCollection.flashcardDecks:
+        return flashcardDecks[id];
+      case RemoteCollection.flashcards:
+        return flashcards[id];
       case RemoteCollection.assets:
         return assets[id];
       case RemoteCollection.userPrefs:

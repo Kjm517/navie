@@ -8,6 +8,8 @@ import '../features/auth/data/auth_repository.dart';
 import '../features/auth/providers.dart';
 import '../features/auth/sign_in_screen.dart';
 import '../features/editor/editor_screen.dart';
+import '../features/flashcards/flashcard_deck_page.dart';
+import '../features/flashcards/flashcard_decks_page.dart';
 import '../features/library/library_screen.dart';
 import '../features/library/trash_screen.dart';
 import '../features/settings/billing_history_screen.dart';
@@ -114,6 +116,24 @@ final routerProvider = Provider<GoRouter>((ref) {
           key: state.pageKey,
           child: const GlobalQuizHistoryPage(),
         ),
+      ),
+      GoRoute(
+        path: '/flashcards',
+        pageBuilder: (context, state) => notablyPage(
+          key: state.pageKey,
+          child: const FlashcardDecksPage(),
+        ),
+        routes: [
+          GoRoute(
+            path: ':deckId',
+            pageBuilder: (context, state) => notablyPage(
+              key: state.pageKey,
+              child: FlashcardDeckPage(
+                deckId: state.pathParameters['deckId']!,
+              ),
+            ),
+          ),
+        ],
       ),
       GoRoute(
         path: '/billing-history',

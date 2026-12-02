@@ -12,6 +12,7 @@ import 'premium_providers.dart';
 
 const kTrialDuration = Duration(days: 7);
 const kTrialQuizLimit = 5;
+const kTrialFlashcardDeckLimit = 3;
 
 String trialStartedKey(String uid) => 'trial_started_at_$uid';
 
@@ -23,6 +24,8 @@ class UserEntitlement {
     required this.tier,
     required this.quizUsed,
     required this.quizLimit,
+    this.deckUsed = 0,
+    this.deckLimit = 0,
     this.trialStartedAt,
     this.trialEndsAt,
   });
@@ -30,6 +33,10 @@ class UserEntitlement {
   final EntitlementTier tier;
   final int quizUsed;
   final int quizLimit;
+
+  /// Flashcard decks generated in the current window, and the cap on it.
+  final int deckUsed;
+  final int deckLimit;
   final DateTime? trialStartedAt;
   final DateTime? trialEndsAt;
 
@@ -47,6 +54,24 @@ class UserEntitlement {
 
   bool get canAccessQuizHistory => hasPremiumFeatures;
 
+  /// Premium: unlimited. Trial: up to [deckLimit]. Free: a small monthly
+  /// allowance, so the feature can be tried before it is bought.
+  ///
+  /// Note this is genuinely metered at every tier, where [canGenerateQuiz]
+  /// hard-stops free accounts at zero. Flashcards are the better shop window:
+  /// a deck survives the month, so one generated deck keeps earning attention
+  /// long after a quiz attempt is forgotten.
+  bool get canGenerateFlashcardDeck => deckUsed < deckLimit || isPremium;
+
+  /// Studying is never gated. Only making new decks is.
+  ///
+  /// Taking away cards someone already made — and has weeks of review history
+  /// on — would read as confiscation, not as the end of a trial.
+  bool get canStudyFlashcards => true;
+
+  int get decksRemaining =>
+      isPremium ? -1 : (deckLimit - deckUsed).clamp(0, deckLimit);
+
   bool get hadTrial => trialStartedAt != null;
 
   bool get trialExpired => hadTrial && !isTrialActive && !isPremium;
@@ -62,6 +87,14 @@ class UserEntitlement {
         EntitlementTier.trial => 'Trial',
         EntitlementTier.free => 'Free',
       };
+
+  String flashcardUsageLabel() {
+    if (isPremium) return 'Unlimited \u00b7 from any PDF or notebook';
+    if (isTrialActive) {
+      return '$deckUsed of $deckLimit trial decks used';
+    }
+    return '$deckUsed of $deckLimit free decks used this month';
+  }
 
   String quizUsageLabel() {
     if (isPremium) return 'Unlimited · from any PDF or deck';
@@ -101,10 +134,17 @@ final entitlementProvider = FutureProvider<UserEntitlement>((ref) async {
         since: trialStart,
         until: trialEnd,
       );
+      final decks = await _countDecks(
+        db,
+        since: trialStart,
+        until: trialEnd,
+      );
       return UserEntitlement(
         tier: EntitlementTier.trial,
         quizUsed: used,
         quizLimit: kTrialQuizLimit,
+        deckUsed: decks,
+        deckLimit: kTrialFlashcardDeckLimit,
         trialStartedAt: trialStart,
         trialEndsAt: trialEnd,
       );
@@ -114,10 +154,13 @@ final entitlementProvider = FutureProvider<UserEntitlement>((ref) async {
   final now = DateTime.now();
   final monthStart = DateTime(now.year, now.month, 1);
   final used = await _countQuizzes(db, since: monthStart);
+  final decks = await _countDecks(db, since: monthStart);
   return UserEntitlement(
     tier: EntitlementTier.free,
     quizUsed: used,
     quizLimit: kFreeQuizLimitPerMonth,
+    deckUsed: decks,
+    deckLimit: kFreeFlashcardDecksPerMonth,
     trialStartedAt: trialStart,
     trialEndsAt: trialStart?.add(kTrialDuration),
   );
@@ -138,6 +181,35 @@ Future<int> _countQuizzes(
   final row = await query.getSingle();
   return row.read(count) ?? 0;
 }
+
+/// Decks *created* in a window.
+///
+/// Counts on `createdAt`, not `updatedAt` as quizzes do: a deck is edited and
+/// reviewed for months, and counting updates would have a single deck consume
+/// the monthly allowance again every time a card was answered.
+Future<int> _countDecks(
+  AppDatabase db, {
+  required DateTime since,
+  DateTime? until,
+}) async {
+  final count = db.flashcardDecks.id.count();
+  final query = db.selectOnly(db.flashcardDecks)..addColumns([count]);
+  query.where(db.flashcardDecks.deletedAt.isNull());
+  query.where(db.flashcardDecks.createdAt.isBiggerOrEqualValue(since));
+  if (until != null) {
+    query.where(db.flashcardDecks.createdAt.isSmallerThanValue(until));
+  }
+  final row = await query.getSingle();
+  return row.read(count) ?? 0;
+}
+
+/// True when the user has run out of flashcard deck generations.
+final flashcardDeckLimitReachedProvider = Provider<bool>((ref) {
+  return ref.watch(entitlementProvider).maybeWhen(
+        data: (e) => !e.canGenerateFlashcardDeck,
+        orElse: () => false,
+      );
+});
 
 /// Premium features (quiz history, etc.) — paid or active trial only.
 final hasPremiumFeaturesProvider = Provider<bool>((ref) {

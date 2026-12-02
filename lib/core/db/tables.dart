@@ -261,3 +261,84 @@ class QuizAttempts extends Table with SyncedTable {
   @override
   Set<Column> get primaryKey => {id};
 }
+
+/// A set of flashcards, usually generated from one document.
+///
+/// Kept separate from [QuizAttempts] even though both come out of the same
+/// AI gateway: a quiz attempt is a record of one sitting and is finished the
+/// moment it is graded, while a deck is a living object the user edits and
+/// returns to for months. Folding them together would mean one of the two
+/// carrying columns that never apply to it.
+class FlashcardDecks extends Table with SyncedTable {
+  TextColumn get id => text()();
+
+  /// Source document, when the deck was generated from one.
+  ///
+  /// `setNull` rather than `cascade` (which is what [QuizAttempts] uses):
+  /// months of review history is worth more than the PDF it came from, so
+  /// deleting the source leaves the deck standing and merely unlinked.
+  TextColumn get documentId => text()
+      .nullable()
+      .references(Documents, #id, onDelete: KeyAction.setNull)();
+
+  TextColumn get title => text()();
+
+  /// e.g. "Chapter 4, pages 61-78" — what the cards were made from.
+  TextColumn get sourceLabel => text().withDefault(const Constant(''))();
+
+  /// Denormalised so the deck list does not have to load every card to show
+  /// "42 cards". Written whenever cards are added or removed.
+  IntColumn get cardCount => integer().withDefault(const Constant(0))();
+
+  DateTimeColumn get createdAt =>
+      dateTime().withDefault(currentDateAndTime)();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// One card, carrying its own spaced-repetition state.
+///
+/// The SM-2 fields live here rather than in a separate review table because
+/// a deck belongs to exactly one account: there is no second learner whose
+/// schedule for this card could differ. Keeping them on the row means a card
+/// and its schedule sync as one record and can never disagree.
+class Flashcards extends Table with SyncedTable {
+  TextColumn get id => text()();
+  TextColumn get deckId => text()
+      .references(FlashcardDecks, #id, onDelete: KeyAction.cascade)();
+
+  TextColumn get front => text()();
+  TextColumn get back => text()();
+  TextColumn get hint => text().nullable()();
+
+  /// 1-based page in the source document, when known — lets the study screen
+  /// offer "show me where this came from".
+  IntColumn get sourcePage => integer().nullable()();
+
+  /// Authoring order, so a hand-edited deck keeps the order the user chose.
+  IntColumn get orderIndex => integer().withDefault(const Constant(0))();
+
+  // ---- SM-2 state -------------------------------------------------------
+
+  /// Easiness factor. SM-2 starts every card at 2.5 and never goes below 1.3.
+  RealColumn get ease => real().withDefault(const Constant(2.5))();
+
+  /// Days until the next review, from the last one.
+  IntColumn get intervalDays => integer().withDefault(const Constant(0))();
+
+  /// Consecutive successful reviews. Reset to 0 by a lapse.
+  IntColumn get repetitions => integer().withDefault(const Constant(0))();
+
+  /// How many times this card has been forgotten after being learned —
+  /// the signal for "this one needs rewriting", not just rescheduling.
+  IntColumn get lapses => integer().withDefault(const Constant(0))();
+
+  /// When this card is next due. Null means never studied.
+  DateTimeColumn get dueAt => dateTime().nullable()();
+
+  DateTimeColumn get lastReviewedAt => dateTime().nullable()();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}

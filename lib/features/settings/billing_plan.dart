@@ -44,3 +44,10 @@ String billingPlanLabel(BillingPlan plan) => switch (plan) {
 enum BillingPlan { none, monthly, yearly, lifetime }
 
 const kFreeQuizLimitPerMonth = 3;
+
+/// Flashcard decks a free account may generate per calendar month.
+///
+/// Deliberately non-zero, unlike quizzes. A deck is the thing that shows what
+/// the feature is for — a locked door sells nothing, and one deck a month is
+/// enough to find that out without replacing a subscription.
+const kFreeFlashcardDecksPerMonth = 1;

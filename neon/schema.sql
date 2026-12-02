@@ -182,6 +182,57 @@ grant select, insert, update, delete on public.user_prefs to authenticated;
 -- `anonymous` gets nothing. Signed-out devices are local-only by design.
 
 -- ---------------------------------------------------------------------------
+-- Flashcards
+--
+-- Two tables rather than one document with an array of cards: a review
+-- updates exactly one card, and a deck of 300 cards studied twice a day would
+-- otherwise rewrite the whole blob on every answer -- and lose a review made
+-- on another device in the same session, because last-writer-wins applies to
+-- the whole row.
+--
+-- `deck_id` lives inside `data`, like every other nested id except pages and
+-- elements. Those two earned real columns because the client filters on them;
+-- cards are always pulled for the whole account at once.
+-- ---------------------------------------------------------------------------
+
+create table if not exists public.flashcard_decks (
+  id text primary key,
+  user_id text not null,
+  data jsonb not null default '{}',
+  updated_at timestamptz not null default now(),
+  deleted_at timestamptz
+);
+
+create table if not exists public.flashcards (
+  id text primary key,
+  user_id text not null,
+  data jsonb not null default '{}',
+  updated_at timestamptz not null default now(),
+  deleted_at timestamptz
+);
+
+create index if not exists flashcard_decks_user_updated
+  on public.flashcard_decks (user_id, updated_at);
+create index if not exists flashcards_user_updated
+  on public.flashcards (user_id, updated_at);
+
+alter table public.flashcard_decks enable row level security;
+alter table public.flashcards      enable row level security;
+
+drop policy if exists "own flashcard_decks" on public.flashcard_decks;
+drop policy if exists "own flashcards"      on public.flashcards;
+
+create policy "own flashcard_decks" on public.flashcard_decks
+  for all to authenticated
+  using (user_id = auth.user_id()) with check (user_id = auth.user_id());
+create policy "own flashcards" on public.flashcards
+  for all to authenticated
+  using (user_id = auth.user_id()) with check (user_id = auth.user_id());
+
+grant select, insert, update, delete on public.flashcard_decks to authenticated;
+grant select, insert, update, delete on public.flashcards      to authenticated;
+
+-- ---------------------------------------------------------------------------
 -- Admins -- single source of truth for staff console access
 --
 -- Bootstrap the first admin after signing that account up through the app
@@ -294,6 +345,8 @@ begin
   if target is null or target = '' then
     raise exception 'target is required.';
   end if;
+  delete from public.flashcards      where user_id = target;
+  delete from public.flashcard_decks where user_id = target;
   delete from public.ink        where user_id = target;
   delete from public.elements   where user_id = target;
   delete from public.pages      where user_id = target;

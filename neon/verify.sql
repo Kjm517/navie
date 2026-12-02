@@ -36,7 +36,8 @@ join pg_namespace n on n.oid = c.relnamespace
 left join pg_policy p on p.polrelid = c.oid
 where n.nspname = 'public'
   and c.relname in ('documents', 'pages', 'elements', 'assets',
-                    'quizzes', 'ink', 'user_prefs', 'admins')
+                    'quizzes', 'ink', 'user_prefs', 'admins',
+                    'flashcard_decks', 'flashcards')
 order by c.relname, p.polname;
 
 -- 4. Helper functions, and who may execute them.
