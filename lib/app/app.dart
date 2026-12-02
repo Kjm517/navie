@@ -1,16 +1,21 @@
 import 'dart:async';
 
+import 'package:app_links/app_links.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_native_splash/flutter_native_splash.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/notifications/notification_providers.dart';
 import '../core/sync/sync_providers.dart';
 import '../core/sync/user_telemetry.dart';
 import '../core/sync/background_keep_alive.dart';
 import '../features/auth/providers.dart';
 import '../features/settings/paymongo_billing.dart';
+import '../features/settings/premium_providers.dart';
+import '../features/settings/renewal_scheduler.dart';
 import '../features/settings/revenuecat_billing.dart';
 import '../features/settings/entitlements.dart';
-import 'design.dart';
 import 'neon_bootstrap.dart';
 import 'providers.dart';
 import 'router.dart';
@@ -32,12 +37,17 @@ class _NotablyAppState extends ConsumerState<NotablyApp>
   bool _splashExpired = false;
   bool _trialExpiredPopupShown = false;
   bool _heartbeatSent = false;
+  bool _nativeSplashRemoved = false;
+
+  StreamSubscription<Uri>? _billingLinkSub;
+  final _scaffoldMessengerKey = GlobalKey<ScaffoldMessengerState>();
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     BackgroundKeepAlive.bindNative();
+    if (!kIsWeb) _initBillingDeepLink();
 
     // Auth restore is a network round trip on some devices and can stall on a
     // broken or offline Play services install. Falling through to the router
@@ -51,8 +61,52 @@ class _NotablyAppState extends ConsumerState<NotablyApp>
   @override
   void dispose() {
     _splashTimer?.cancel();
+    unawaited(_billingLinkSub?.cancel());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  /// Listens for `io.supabase.notably://billing-callback/` — the app returns
+  /// here after a PayMongo checkout opened in the system browser.
+  ///
+  /// The link itself carries no payment claim; it is only a signal to go
+  /// re-ask the worker (which re-asks PayMongo) what actually happened. Both
+  /// the cold-start link (app was closed while paying) and the live stream
+  /// (app was merely backgrounded) are covered.
+  void _initBillingDeepLink() {
+    final appLinks = AppLinks();
+
+    appLinks.getInitialLink().then((uri) {
+      if (uri != null) _handleBillingLink(uri);
+    });
+
+    _billingLinkSub = appLinks.uriLinkStream.listen(
+      _handleBillingLink,
+      onError: (Object e) => debugPrint('Billing deep link error: $e'),
+    );
+  }
+
+  void _handleBillingLink(Uri uri) {
+    if (uri.host != 'billing-callback') return;
+    unawaited(_settleBillingReturn());
+  }
+
+  Future<void> _settleBillingReturn() async {
+    await ref.read(payMongoEntitlementRefreshProvider)();
+    if (!mounted) return;
+    final router = ref.read(routerProvider);
+    final isPremium = ref.read(payMongoPremiumActiveProvider);
+    router.go('/settings');
+    final messenger = _scaffoldMessengerKey.currentState;
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(
+          isPremium
+              ? 'Payment received — Premium is active.'
+              : 'Back in Notably — checking your payment…',
+        ),
+      ),
+    );
   }
 
   @override
@@ -74,6 +128,8 @@ class _NotablyAppState extends ConsumerState<NotablyApp>
     // soon as someone signs in.
     ref.watch(revenueCatSyncProvider);
     ref.watch(payMongoSyncProvider);
+    ref.watch(pushRegistrationProvider);
+    ref.watch(renewalReminderSyncProvider);
     ref.watch(syncEngineProvider);
     final themeMode = ref.watch(themeModeProvider);
     final authState = ref.watch(authStateProvider);
@@ -105,43 +161,40 @@ class _NotablyAppState extends ConsumerState<NotablyApp>
       });
     });
 
-    // Supabase restores a persisted session asynchronously, so right after
-    // launch "signed out" and "not loaded yet" look identical. Hold on a quiet
-    // splash until the state resolves, or a signed-in user flashes through
-    // the sign-in screen on every cold start. Local-only runs skip this —
-    // there's no session to restore there.
-    if (neonReady && authState.isLoading && !_splashExpired) {
-      return MaterialApp(
-        title: 'Notably',
-        debugShowCheckedModeBanner: false,
-        theme: AppTheme.light(),
-        darkTheme: AppTheme.dark(),
-        themeMode: themeMode,
-        home: const _SplashScreen(),
-      );
+    // The session is restored from disk asynchronously, so right after launch
+    // "signed out" and "not loaded yet" look identical. Keep the *native*
+    // launch screen (notably_logo_splash) covering the UI until that resolves —
+    // do not paint a second Flutter splash on top of it (that looked like two
+    // launch screens). Otherwise a signed-in user flashes through the sign-in
+    // screen on every cold start. Local-only builds have nothing to wait for.
+    final holdSplash = neonReady && authState.isLoading && !_splashExpired;
+    if (!holdSplash && !_nativeSplashRemoved) {
+      _nativeSplashRemoved = true;
+      // After this frame so the router is already under the splash.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        FlutterNativeSplash.remove();
+      });
     }
 
     return MaterialApp.router(
       title: 'Notably',
+      scaffoldMessengerKey: _scaffoldMessengerKey,
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light(),
       darkTheme: AppTheme.dark(),
       themeMode: themeMode,
       routerConfig: ref.watch(routerProvider),
-    );
-  }
-}
-
-/// Quiet brand splash shown while Supabase restores the session — the app mark
-/// on the canvas colour, deliberately without a spinner.
-class _SplashScreen extends StatelessWidget {
-  const _SplashScreen();
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: context.tokens.canvas,
-      body: const Center(child: AppMark(size: 96)),
+      // Black under the native splash so a mid-handoff frame never flashes white.
+      builder: (context, child) {
+        if (!holdSplash) return child ?? const SizedBox.shrink();
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            const ColoredBox(color: Color(0xFF000000)),
+            if (child != null) Opacity(opacity: 0, child: child),
+          ],
+        );
+      },
     );
   }
 }

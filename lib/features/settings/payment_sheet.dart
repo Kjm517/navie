@@ -15,11 +15,21 @@ import 'entitlements.dart';
 import 'payment_marks.dart';
 import 'paymongo_billing.dart';
 import 'premium_providers.dart';
+import 'qr_checkout_screen.dart';
 import 'revenuecat_billing.dart';
 import 'settings_widgets.dart';
 import '../admin/voucher_api.dart';
 
-enum _PayMethod { store, card, gcash, maya }
+enum _PayMethod { store, card, gcash, maya, qrph }
+
+/// Channels PayMongo has not activated on this merchant account yet.
+///
+/// Offering them only produces "payment method is not allowed" at checkout,
+/// which reads like a broken app. QR Ph covers the same payers — GCash, Maya
+/// and every major bank app scan it — so nothing is lost by hiding these
+/// until the dashboard enables them. Flip to false per method to restore.
+const _showCardOption = false;
+const _showWalletOptions = false;
 
 class PaymentSheet extends ConsumerStatefulWidget {
   const PaymentSheet({
@@ -152,6 +162,7 @@ class _PaymentSheetState extends ConsumerState<PaymentSheet> {
         _PayMethod.card => PayMongoMethod.card,
         _PayMethod.gcash => PayMongoMethod.gcash,
         _PayMethod.maya => PayMongoMethod.paymaya,
+        _PayMethod.qrph => PayMongoMethod.qrph,
         _ => null,
       };
 
@@ -178,7 +189,10 @@ class _PaymentSheetState extends ConsumerState<PaymentSheet> {
       if (isPurchaseCancelled(e)) return;
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$e')),
+        SnackBar(
+          content: Text(_readableError(e)),
+          duration: const Duration(seconds: 8),
+        ),
       );
     } finally {
       if (mounted) setState(() => _processing = false);
@@ -222,13 +236,34 @@ class _PaymentSheetState extends ConsumerState<PaymentSheet> {
       _finish('Premium activated — enjoy unlimited quizzes!');
       return;
     }
-    final redirect = checkout.redirectUrl;
-    if (redirect == null || redirect.isEmpty) {
-      throw StateError('Checkout did not return a payment URL.');
-    }
     final pendingId = checkout.paymentIntentId;
     if (pendingId != null && pendingId.isNotEmpty) {
       await billing.markPendingCheckout(pendingId);
+    }
+
+    // QR Ph returns a code to display rather than a page to open.
+    final qrImage = checkout.qrImageUrl;
+    if (qrImage != null && qrImage.isNotEmpty) {
+      if (pendingId == null || pendingId.isEmpty) {
+        throw StateError('Checkout did not return a payment reference.');
+      }
+      if (!mounted) return;
+      // The scan screen polls the worker and, on success, refreshes
+      // entitlement and routes to Settings itself.
+      await QrCheckoutScreen.show(
+        context,
+        plan: widget.plan,
+        method: method,
+        amountPhp: _subtotal - _discount(true),
+        qrImageUrl: qrImage,
+        paymentIntentId: pendingId,
+      );
+      return;
+    }
+
+    final redirect = checkout.redirectUrl;
+    if (redirect == null || redirect.isEmpty) {
+      throw StateError('Checkout did not return a payment URL.');
     }
 
     final uri = Uri.parse(redirect);
@@ -247,7 +282,9 @@ class _PaymentSheetState extends ConsumerState<PaymentSheet> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          'Complete payment, then return to Notably.',
+          kIsWeb
+              ? 'Complete payment, then return to Notably.'
+              : 'Complete payment — you\'ll be brought back to Notably automatically.',
         ),
         duration: const Duration(seconds: 6),
       ),
@@ -265,7 +302,7 @@ class _PaymentSheetState extends ConsumerState<PaymentSheet> {
     if (!_defaultMethodSet) {
       _defaultMethodSet = true;
       if (!_useStore && _useWallets) {
-        _method = _PayMethod.card;
+        _method = _showCardOption ? _PayMethod.card : _PayMethod.qrph;
       }
     }
     final t = context.tokens;
@@ -385,24 +422,46 @@ class _PaymentSheetState extends ConsumerState<PaymentSheet> {
                   onTap: () => setState(() => _method = _PayMethod.store),
                 ),
               if (_useWallets) ...[
+                if (_showCardOption)
+                  _PayRow(
+                    leading: const PaymentMark.card(),
+                    label: 'Debit / Credit card',
+                    subtitle: PayMongoMethod.card.subtitle,
+                    selected: _method == _PayMethod.card,
+                    onTap: () => setState(() => _method = _PayMethod.card),
+                  ),
+                if (_showWalletOptions) ...[
+                  _PayRow(
+                    leading: const PaymentMark.gcash(),
+                    label: 'GCash',
+                    selected: _method == _PayMethod.gcash,
+                    onTap: () => setState(() => _method = _PayMethod.gcash),
+                  ),
+                  _PayRow(
+                    leading: const PaymentMark.maya(),
+                    label: 'Maya',
+                    selected: _method == _PayMethod.maya,
+                    onTap: () => setState(() => _method = _PayMethod.maya),
+                  ),
+                ],
                 _PayRow(
-                  leading: const PaymentMark.card(),
-                  label: 'Debit / Credit card',
-                  subtitle: PayMongoMethod.card.subtitle,
-                  selected: _method == _PayMethod.card,
-                  onTap: () => setState(() => _method = _PayMethod.card),
-                ),
-                _PayRow(
-                  leading: const PaymentMark.gcash(),
-                  label: 'GCash',
-                  selected: _method == _PayMethod.gcash,
-                  onTap: () => setState(() => _method = _PayMethod.gcash),
-                ),
-                _PayRow(
-                  leading: const PaymentMark.maya(),
-                  label: 'Maya',
-                  selected: _method == _PayMethod.maya,
-                  onTap: () => setState(() => _method = _PayMethod.maya),
+                  leading: SizedBox(
+                    width: PaymentMark.slotWidth,
+                    height: PaymentMark.size,
+                    child: Center(
+                      child: Icon(
+                        Icons.qr_code_2_rounded,
+                        size: 22,
+                        color: _method == _PayMethod.qrph
+                            ? t.premiumText
+                            : t.textMuted,
+                      ),
+                    ),
+                  ),
+                  label: 'QR Ph',
+                  subtitle: 'Scan with GCash, Maya, or any bank app',
+                  selected: _method == _PayMethod.qrph,
+                  onTap: () => setState(() => _method = _PayMethod.qrph),
                 ),
               ],
               if (!_useStore && !_useWallets)
@@ -445,8 +504,31 @@ class _PaymentSheetState extends ConsumerState<PaymentSheet> {
     );
   }
 
+  /// Turns PayMongo's wording into something the user can act on.
+  ///
+  /// "payment method is not allowed" means the channel is not switched on for
+  /// the merchant account — nothing the payer did, and nothing retrying fixes.
+  String _readableError(Object e) {
+    final raw = e.toString().replaceFirst('Bad state: ', '');
+    final lower = raw.toLowerCase();
+
+    if (lower.contains('not allowed') || lower.contains('not enabled')) {
+      final method = _selectedPayMongo?.label ?? 'That method';
+      return '$method is not switched on for this account yet. '
+          'Try another payment method.';
+    }
+    if (lower.contains('sign in')) {
+      return 'Sign in to pay.';
+    }
+    if (lower.contains('not configured')) {
+      return 'Payments are not set up on the server yet.';
+    }
+    return raw;
+  }
+
   String _buttonLabel() {
     if (_method == _PayMethod.store && _useStore) return 'Start free trial';
+    if (_method == _PayMethod.qrph) return 'Show QR code';
     if (_selectedPayMongo != null) {
       return _selectedPayMongo == PayMongoMethod.card
           ? 'Pay with card'
@@ -456,8 +538,12 @@ class _PaymentSheetState extends ConsumerState<PaymentSheet> {
   }
 
   String _footnote() {
+    if (_method == _PayMethod.qrph) {
+      return 'Scan with your phone. Premium unlocks by itself once PayMongo '
+          'confirms the payment.';
+    }
     if (kIsWeb) {
-      return 'On the web, Premium is billed with card, GCash, or Maya.';
+      return 'Pay with QR Ph — scan from GCash, Maya, or your bank app.';
     }
     if (_method == _PayMethod.store && _useStore) {
       return 'Subscriptions are managed by ${defaultTargetPlatform == TargetPlatform.iOS ? 'Apple' : 'Google'}.';

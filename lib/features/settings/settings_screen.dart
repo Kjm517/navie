@@ -19,6 +19,9 @@ import 'entitlements.dart';
 import 'about_notably_sheet.dart';
 import 'bug_report_sheet.dart';
 import 'paymongo_billing.dart';
+import 'manage_plan_sheet.dart';
+import 'notification_settings_card.dart';
+import 'renewal_reminder_card.dart';
 import 'premium_plan_sheet.dart';
 import 'premium_providers.dart';
 import 'settings_widgets.dart';
@@ -75,7 +78,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 SettingsSection(
                   label: 'Plan',
                   child: ent?.isPremium == true
-                      ? _ActivePlanCard(plan: plan, renewsAt: renews)
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            const RenewalReminderCard(),
+                            _ActivePlanCard(
+                              plan: plan,
+                              renewsAt: renews,
+                              cancelled: ref.watch(premiumCancelledProvider),
+                            ),
+                          ],
+                        )
                       : ent?.isTrialActive == true
                           ? _TrialPlanCard(entitlement: ent!)
                           : _GoPremiumCard(trialExpired: ent?.trialExpired ?? false),
@@ -86,6 +99,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     entitlement: ent,
                     hasPremiumFeatures: hasPremiumFeatures,
                   ),
+                ),
+                SettingsSection(
+                  label: 'Notifications',
+                  child: const NotificationSettingsCard(),
                 ),
                 SettingsSection(
                   label: 'Appearance',
@@ -339,11 +356,11 @@ class _GoPremiumCard extends StatelessWidget {
           Text(
             trialExpired
                 ? (kIsWeb
-                    ? 'Your trial has ended. On the web, Premium is card, GCash, or Maya from ${monthlyPriceLabel()}.'
+                    ? 'Your trial has ended. Premium is QR Ph — scan from GCash, Maya, or your bank app — from ${monthlyPriceLabel()}.'
                     : 'Your 7-day trial has ended. Premium from ${monthlyPriceLabel()} '
                         'keeps unlimited AI quizzes, history, and 15 GB storage.')
                 : (kIsWeb
-                    ? 'Premium on the web is billed with card, GCash, or Maya from ${monthlyPriceLabel()} — not Google Play.'
+                    ? 'Premium on the web is billed with QR Ph from ${monthlyPriceLabel()} — not Google Play.'
                     : 'Start a 7-day trial with $kTrialQuizLimit AI quizzes, or go Premium from '
                         '${monthlyPriceLabel()} — ${yearlyPriceLabel()} ${yearlySavingsLabel().toLowerCase()}.'),
             style: TextStyle(fontSize: 13, color: t.textSecondary, height: 1.4),
@@ -368,10 +385,15 @@ class _GoPremiumCard extends StatelessWidget {
 }
 
 class _ActivePlanCard extends StatelessWidget {
-  const _ActivePlanCard({required this.plan, this.renewsAt});
+  const _ActivePlanCard({
+    required this.plan,
+    this.renewsAt,
+    this.cancelled = false,
+  });
 
   final BillingPlan plan;
   final DateTime? renewsAt;
+  final bool cancelled;
 
   @override
   Widget build(BuildContext context) {
@@ -382,7 +404,9 @@ class _ActivePlanCard extends StatelessWidget {
         ? 'Never expires'
         : renewsAt == null
             ? 'Active subscription'
-            : 'Renews ${DateFormat.yMMMd().format(renewsAt!)}';
+            : cancelled
+                ? 'Cancelled · active until ${DateFormat.yMMMd().format(renewsAt!)}'
+                : 'Renews ${DateFormat.yMMMd().format(renewsAt!)}';
 
     return PremiumGradientCard(
       child: Column(
@@ -411,7 +435,10 @@ class _ActivePlanCard extends StatelessWidget {
                   ],
                 ),
               ),
-              const TierBadge(label: 'Active', premium: true),
+              TierBadge(
+                label: cancelled ? 'Ending' : 'Active',
+                premium: true,
+              ),
             ],
           ),
           const SizedBox(height: 14),
@@ -419,7 +446,7 @@ class _ActivePlanCard extends StatelessWidget {
             children: [
               Expanded(
                 child: OutlinedButton(
-                  onPressed: () => PremiumPlanSheet.show(context),
+                  onPressed: () => ManagePlanSheet.show(context),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: t.premiumText,
                     side: BorderSide(color: t.premium.withValues(alpha: 0.4)),
@@ -520,7 +547,7 @@ class _AiFeaturesCard extends ConsumerWidget {
     if (paused) return 'Paused — notes stay on this device';
     return switch (status.phase) {
       SyncPhase.disabled => 'Sign in to sync across devices',
-      SyncPhase.idle => 'Up to date',
+      SyncPhase.idle => status.message ?? 'Up to date',
       SyncPhase.syncing => status.progressMessage ?? 'Syncing…',
       SyncPhase.pending =>
         status.pendingChanges > 0

@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'app/app.dart';
 import 'app/crash_guard.dart';
 import 'app/neon_bootstrap.dart';
+import 'core/notifications/notification_service.dart';
 import 'app/providers.dart';
 import 'core/prefs/shared_preferences_bootstrap.dart';
 import 'features/admin/admin_neon.dart';
@@ -52,6 +53,7 @@ Future<Widget> bootstrap() async {
   // Never fatal: if Neon isn't configured the app runs local-only, and
   // initNeon() records which .env value is missing.
   await initNeon();
+  unawaited(NotificationService.instance.init());
 
   await configureRevenueCat();
 

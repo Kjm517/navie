@@ -6,6 +6,17 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- Page scanning (ImportService.captureScanPage). -->
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <!-- Reading imported images. On Android 13+ the photo picker needs no
+         permission at all, so READ_MEDIA_IMAGES is scoped to older releases
+         and READ_EXTERNAL_STORAGE stops at 32. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"
+        android:maxSdkVersion="34"/>
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32"/>
+    <!-- Re-post scheduled reminders after a reboot. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
 
     <application
@@ -33,6 +44,26 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <!--
+                PayMongo checkout return (io.supabase.notably://billing-callback/).
+
+                Belongs on MainActivity, not on the auth CallbackActivity below:
+                `app_links` reads the intent delivered to the *main* activity, and
+                `app.dart` listens on its stream. The scheme is Supabase-era naming
+                with nothing Supabase left behind it — it is hardcoded in
+                `worker/src/billing.ts` (APP_DEEP_LINK), so renaming it means
+                changing the Worker and redeploying before any shipped build can
+                come back from a checkout. Left alone deliberately; see
+                docs/neon-migration.md.
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data
+                    android:scheme="io.supabase.notably"
+                    android:host="billing-callback"/>
             </intent-filter>
         </activity>
         <!--

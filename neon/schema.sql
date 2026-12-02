@@ -22,6 +22,17 @@
 --      privileged work connects as the branch owner over the serverless
 --      driver instead, which bypasses RLS by ownership.
 
+-- This file is written to be re-runnable, which means `drop policy if exists`
+-- and `create table if not exists` throughout. On a FIRST run there is nothing
+-- to drop, so Postgres raises a NOTICE per policy -- 'policy "own documents"
+-- for relation "public.documents" does not exist, skipping'. The Neon SQL
+-- Editor shows those as amber toasts that look exactly like failures. They are
+-- not: the run that produces them is the run that creates everything.
+--
+-- Nothing below depends on a NOTICE being visible, so turn them down and let a
+-- clean run read clean. Real problems are WARNING or above and still show.
+set client_min_messages = warning;
+
 -- ---------------------------------------------------------------------------
 -- Tables
 -- ---------------------------------------------------------------------------

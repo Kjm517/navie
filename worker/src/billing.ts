@@ -26,6 +26,9 @@ export interface BillingRecord {
   updatedAt: string;
 }
 
+/** PayMongo rejects any charge below ₱20. */
+const PAYMONGO_MINIMUM_CENTAVOS = 2000;
+
 const PLAN_AMOUNTS_CENTAVOS: Record<PaidBillingPlan, number> = {
   monthly: 19900,
   yearly: 149900,
@@ -63,16 +66,19 @@ export async function amountCentavosForPlan(
   if (base <= 0) return 0;
   const resolved = await resolveVoucherDiscount(bucket, voucher);
   if (resolved) {
-    if (
+    const discounted =
       resolved.discountKind === 'amount' &&
       (resolved.discountAmountCentavos ?? 0) > 0
-    ) {
-      return Math.max(0, base - (resolved.discountAmountCentavos ?? 0));
-    }
-    const discounted = Math.round(base * (1 - resolved.discountRate));
-    // 100% off is free. Anything else still has PayMongo's ₱20 floor.
+        ? base - (resolved.discountAmountCentavos ?? 0)
+        : Math.round(base * (1 - resolved.discountRate));
+
+    // Free is free — the caller grants premium without touching PayMongo.
     if (discounted <= 0) return 0;
-    return Math.max(2000, discounted);
+    // Anything still payable must clear PayMongo's ₱20 minimum, or checkout
+    // fails with an error the user cannot act on. This floor once applied to
+    // percentage vouchers only, so a large peso-off code produced an
+    // unchargeable amount.
+    return Math.max(PAYMONGO_MINIMUM_CENTAVOS, discounted);
   }
   return base;
 }
@@ -119,13 +125,86 @@ function addPlanDuration(from: Date, plan: PaidBillingPlan): Date {
   return next;
 }
 
+/** One settled payment. Appended per successful charge, never overwritten. */
+export interface PaymentLedgerEntry {
+  paymentIntentId?: string;
+  plan: PaidBillingPlan;
+  /** card | gcash | paymaya | qrph, or absent for admin/voucher grants. */
+  method?: PayMongoMethod;
+  amountCentavos: number;
+  paidAt: string;
+  /** Expiry this payment bought, after any stacking onto an existing term. */
+  expiresAt: string;
+}
+
+function paymentsKey(uid: string): string {
+  return `users/${uid}/payments.json`;
+}
+
+export async function readPaymentLedger(
+  bucket: R2Bucket,
+  uid: string,
+): Promise<PaymentLedgerEntry[]> {
+  const object = await bucket.get(paymentsKey(uid));
+  if (!object) return [];
+  try {
+    const parsed = JSON.parse(await object.text());
+    return Array.isArray(parsed) ? (parsed as PaymentLedgerEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function appendPaymentLedger(
+  bucket: R2Bucket,
+  uid: string,
+  entry: PaymentLedgerEntry,
+): Promise<void> {
+  const entries = await readPaymentLedger(bucket, uid);
+  // The caller already deduped by intent id, but a webhook and a status poll
+  // racing on the same intent could still both land here.
+  if (
+    entry.paymentIntentId &&
+    entries.some((e) => e.paymentIntentId === entry.paymentIntentId)
+  ) {
+    return;
+  }
+  entries.push(entry);
+  await bucket.put(paymentsKey(uid), JSON.stringify(entries), {
+    httpMetadata: { contentType: 'application/json' },
+  });
+}
+
 export async function grantPremiumFromPayment(
   bucket: R2Bucket,
   uid: string,
   plan: PaidBillingPlan,
-  opts?: { paymentIntentId?: string; wallet?: PayMongoMethod },
+  opts?: {
+    paymentIntentId?: string;
+    wallet?: PayMongoMethod;
+    /** Actually charged, in centavos. Falls back to list price when unknown. */
+    amountCentavos?: number | null;
+  },
 ): Promise<BillingRecord> {
   const existing = await readBillingRecord(bucket, uid);
+
+  // Idempotency: the status endpoint polls every few seconds while the payer
+  // is looking at the QR, and the webhook / return page can fire for the same
+  // intent too. Without this guard each poll would extend the expiry again.
+  // Only PayMongo ids are deduped — voucher grants reuse their code as the id
+  // and must stay redeemable for a later renewal.
+  const dedupable =
+    opts?.paymentIntentId != null &&
+    (opts.paymentIntentId.startsWith('pi_') ||
+      opts.paymentIntentId.startsWith('cs_'));
+  if (
+    dedupable &&
+    existing?.isPremium &&
+    existing.paymentIntentId === opts!.paymentIntentId
+  ) {
+    return existing;
+  }
+
   const now = new Date();
   let base = now;
   if (existing?.expiresAt) {
@@ -143,6 +222,21 @@ export async function grantPremiumFromPayment(
     updatedAt: now.toISOString(),
   };
   await writeBillingRecord(bucket, uid, record);
+
+  // The billing record only ever holds the *latest* payment; the ledger is
+  // what makes renewals and payment history visible in the admin console.
+  await appendPaymentLedger(bucket, uid, {
+    paymentIntentId: opts?.paymentIntentId,
+    plan,
+    method: opts?.wallet,
+    // The real charge, not the list price — a voucher may have discounted it,
+    // and recording the sticker price makes revenue reports disagree with
+    // PayMongo's own numbers.
+    amountCentavos: opts?.amountCentavos ?? PLAN_AMOUNTS_CENTAVOS[plan],
+    paidAt: now.toISOString(),
+    expiresAt: record.expiresAt!,
+  });
+
   return record;
 }
 
@@ -186,7 +280,7 @@ export async function handleBillingCheckout(
 ): Promise<Response> {
   const body = (await request.json()) as {
     plan?: PaidBillingPlan;
-    /** Preferred: card | gcash | paymaya */
+    /** Preferred: card | gcash | paymaya | qrph */
     method?: string;
     /** Legacy alias for method */
     wallet?: string;
@@ -199,7 +293,10 @@ export async function handleBillingCheckout(
     return json({ error: 'Invalid plan.' }, 400);
   }
   if (!isPayMongoMethod(methodRaw)) {
-    return json({ error: 'Invalid payment method. Use card, gcash, or paymaya.' }, 400);
+    return json(
+      { error: 'Invalid payment method. Use card, gcash, paymaya, or qrph.' },
+      400,
+    );
   }
   const method = methodRaw;
 
@@ -213,6 +310,7 @@ export async function handleBillingCheckout(
     const record = await grantPremiumFromPayment(env.BUCKET, uid, plan, {
       paymentIntentId: `voucher:${(body.voucher ?? 'free').trim()}`,
       wallet: method,
+      amountCentavos: 0,
     });
     return json({
       granted: true,
@@ -247,6 +345,7 @@ export async function handleBillingCheckout(
 
   return json({
     redirectUrl: checkout.redirectUrl,
+    qrImageUrl: checkout.qrImageUrl,
     paymentIntentId: checkout.paymentIntentId,
     amountCentavos,
     plan,
@@ -255,12 +354,122 @@ export async function handleBillingCheckout(
   });
 }
 
+/// The caller's own payment history, newest first.
+///
+/// Same ledger the admin console reads, scoped to one uid — the app used to
+/// keep this only in device prefs, so a reinstall or a second device showed an
+/// empty history for someone who had paid.
+export async function handleBillingPayments(
+  env: { BUCKET: R2Bucket },
+  uid: string,
+): Promise<Response> {
+  const entries = await readPaymentLedger(env.BUCKET, uid);
+  const payments = [...entries].sort((a, b) =>
+    (b.paidAt ?? '').localeCompare(a.paidAt ?? ''),
+  );
+  return json({ payments });
+}
+
 export async function handleBillingEntitlement(
   env: { BUCKET: R2Bucket },
   uid: string,
 ): Promise<Response> {
   const record = await readBillingRecord(env.BUCKET, uid);
   return json(entitlementResponse(record));
+}
+
+export type BillingPaymentStatus =
+  | 'paid'
+  | 'pending'
+  | 'failed'
+  | 'unknown';
+
+/**
+ * Polled by the QR checkout screen while the payer is scanning.
+ *
+ * Confirmation is server-side only: we ask PayMongo what the intent's status
+ * is (or trust an already-written billing record). The client never asserts
+ * that it paid, so there is nothing for it to lie about — the same reason the
+ * webhook stays the primary grant path.
+ */
+export async function handleBillingStatus(
+  env: {
+    BUCKET: R2Bucket;
+    PAYMONGO_SECRET_KEY?: string;
+  },
+  uid: string,
+  paymentIntentId: string | null,
+): Promise<Response> {
+  if (!paymentIntentId?.trim()) {
+    return json({ error: 'Missing paymentIntentId.' }, 400);
+  }
+  const intentId = paymentIntentId.trim();
+
+  // Fast path: the webhook already landed for this intent.
+  const record = await readBillingRecord(env.BUCKET, uid);
+  if (record?.isPremium && record.paymentIntentId === intentId) {
+    return json({ status: 'paid', ...entitlementResponse(record) });
+  }
+
+  // Card checkout sessions (cs_...) have no retrievable intent until PayMongo
+  // creates one, so for those the webhook is the only signal.
+  if (!intentId.startsWith('pi_') || !payMongoConfigured(env)) {
+    return json({
+      status: record?.isPremium ? 'paid' : 'pending',
+      ...entitlementResponse(record ?? null),
+    });
+  }
+
+  let intent: Awaited<ReturnType<typeof retrievePaymentIntent>>;
+  try {
+    intent = await retrievePaymentIntent(env.PAYMONGO_SECRET_KEY!, intentId);
+  } catch {
+    // Transient PayMongo error — the poller should keep waiting, not fail.
+    return json({ status: 'unknown', ...entitlementResponse(record ?? null) });
+  }
+
+  // The intent id came from the client, so bind it to the caller before it can
+  // grant anything: without this, any signed-in user could poll someone else's
+  // successful intent and be handed their premium.
+  if (intent.metadata.uid !== uid) {
+    return json({ error: 'Payment does not belong to this account.' }, 403);
+  }
+
+  const status = mapIntentStatus(intent.status);
+  if (status === 'paid') {
+    const plan = intent.metadata.plan;
+    if (plan !== 'monthly' && plan !== 'yearly') {
+      return json({ status: 'unknown', ...entitlementResponse(record ?? null) });
+    }
+    const granted = await grantPremiumFromPayment(env.BUCKET, uid, plan, {
+      paymentIntentId: intentId,
+      wallet: (intent.metadata.method ?? intent.metadata.wallet) as
+        | PayMongoMethod
+        | undefined,
+      amountCentavos: intent.amountCentavos,
+    });
+    return json({ status: 'paid', ...entitlementResponse(granted) });
+  }
+
+  return json({ status, ...entitlementResponse(record ?? null) });
+}
+
+function mapIntentStatus(raw: string): BillingPaymentStatus {
+  switch (raw) {
+    case 'succeeded':
+    case 'paid':
+      return 'paid';
+    case 'awaiting_payment_method':
+    case 'awaiting_next_action':
+    case 'processing':
+      return 'pending';
+    case 'cancelled':
+    case 'canceled':
+    case 'failed':
+      return 'failed';
+    default:
+      return 'unknown';
+  }
 }
 
 export async function handleBillingReturn(
@@ -275,6 +484,8 @@ export async function handleBillingReturn(
     url.searchParams.get('payment_intent_id') ??
     url.searchParams.get('payment_intent');
 
+  let paid = false;
+
   if (paymentIntentId && payMongoConfigured(env)) {
     try {
       const intent = await retrievePaymentIntent(
@@ -282,6 +493,7 @@ export async function handleBillingReturn(
         paymentIntentId,
       );
       if (intent.status === 'succeeded') {
+        paid = true;
         const uid = intent.metadata.uid;
         const plan = intent.metadata.plan as BillingPlan | undefined;
         const wallet = intent.metadata.wallet as PayMongoMethod | undefined;
@@ -289,6 +501,7 @@ export async function handleBillingReturn(
           await grantPremiumFromPayment(env.BUCKET, uid, plan, {
             paymentIntentId,
             wallet,
+            amountCentavos: intent.amountCentavos,
           });
         }
       }
@@ -297,7 +510,8 @@ export async function handleBillingReturn(
     }
   }
 
-  return htmlReturnPage(url.searchParams.get('status'));
+  const status = url.searchParams.get('status');
+  return htmlReturnPage(paid || status !== 'failed');
 }
 
 export async function handleBillingWebhook(
@@ -384,8 +598,10 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-function htmlReturnPage(status: string | null): Response {
-  const paid = status !== 'failed';
+/** Custom scheme already registered natively for Supabase's own OAuth return. */
+const APP_DEEP_LINK = 'io.supabase.notably://billing-callback/';
+
+function htmlReturnPage(paid: boolean): Response {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -399,16 +615,25 @@ function htmlReturnPage(status: string | null): Response {
     .card { max-width:420px; background:#1c1c1c; border:1px solid #333;
       border-radius:16px; padding:28px; text-align:center; }
     h1 { font-size:22px; margin:0 0 8px; }
-    p { color:#aaa; line-height:1.5; margin:0; }
+    p { color:#aaa; line-height:1.5; margin:0 0 20px; }
+    a.button { display:inline-block; background:#fff; color:#111; text-decoration:none;
+      font-weight:600; padding:12px 22px; border-radius:12px; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>${paid ? 'Payment received' : 'Payment incomplete'}</h1>
     <p>${paid
-      ? 'Return to the Notably app — Premium unlocks automatically once payment is confirmed.'
+      ? 'Taking you back to Notably — Premium unlocks automatically.'
       : 'You can close this page and try again from Notably.'}</p>
+    <a class="button" href="${APP_DEEP_LINK}">Open Notably</a>
   </div>
+  <script>
+    // Most mobile browsers allow one programmatic custom-scheme navigation
+    // right after page load; if the app isn't installed this just no-ops and
+    // the button above stays as a manual fallback.
+    location.href = ${JSON.stringify(APP_DEEP_LINK)};
+  </script>
 </body>
 </html>`;
   return new Response(html, {

@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+
+import 'ai_gateway_client.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
 
@@ -46,12 +48,21 @@ class GeminiService {
         _modelName = model ?? _kDefaultModel;
 
   final String _apiKey;
+
+  /// Built lazily so a local-only build never constructs an HTTP client.
+  AiGatewayClient? _gateway;
   final String _modelName;
 
-  bool get enabled => _apiKey.isNotEmpty;
+  /// Whether a quiz can be generated at all.
+  ///
+  /// A bundled key is no longer required: the Worker holds one. Keeping the
+  /// old key check here would have disabled AI on exactly the builds that are
+  /// doing the right thing by shipping without a secret.
+  bool get enabled => aiGatewayAvailable || _apiKey.isNotEmpty;
 
   /// Coarse key type for logs — never the secret itself.
   String get keyKind {
+    if (aiGatewayAvailable) return 'server-side (no key in this app)';
     if (_apiKey.startsWith('AQ.')) return 'auth key';
     if (_apiKey.startsWith('AIza')) return 'standard key';
     return 'api key';
@@ -75,7 +86,8 @@ class GeminiService {
   }) async {
     if (!enabled) {
       throw StateError(
-        'Gemini API key not configured. Add GEMINI_API_KEY to .env and rebuild.',
+        'AI is not configured. Set NOTABLY_FILE_ENDPOINT so the app can reach '
+        'the Worker, or add GEMINI_API_KEY for a local-only build.',
       );
     }
 
@@ -269,6 +281,16 @@ Return a JSON array only. Each element:
   "highlight": {"x": 0.08, "y": 0.40, "w": 0.38, "h": 0.019}
 }
 ${kinds.contains('shortAnswer') ? 'For shortAnswer, choices is []. ' : 'Do not emit shortAnswer. '}${kinds.contains('trueFalse') ? 'For trueFalse, choices must be ["True", "False"]. ' : ''}pageIndex is 0-based from the source headings.
+${kinds.contains('identification') && hasImages ? '''
+IDENTIFICATION (label-the-diagram items)
+The student is shown the page image with a marker drawn on it and types what the marked thing is.
+- Only write these for an actual figure you can SEE in an attached page image: a labelled diagram, a micrograph, a chart, an anatomical plate. Never from prose.
+- "highlight" is REQUIRED and is the thing being asked about, not the passage describing it. Make it tight around the single structure — roughly 0.03–0.12 wide and tall. A box covering half the figure is useless.
+- "prompt" must not name the answer. Write "What is the marked structure?" or "Name the marked layer.", never "Where is the Golgi?".
+- "acceptedAnswer" is the label a student would write: "Golgi apparatus", "mitochondrion", "left ventricle".
+- "choices" is [].
+- If a page has no figure worth labelling, write a different kind instead. Do not invent a marker position.
+''' : 'Do not emit identification.'}
 
 SOURCE QUOTE (this is what the student is shown)
 "sourceQuote" is ONE sentence copied CHARACTER FOR CHARACTER out of the page text above — the sentence that states the answer.
@@ -296,6 +318,8 @@ ${additionalInstructions != null ? '\nAdditional instructions: $additionalInstru
         '{"kind":"multipleChoice","prompt":"Why do eukaryotic cells contain ribosomes?","choices":["They synthesise proteins from amino acids","They store the cell\'s genetic material","They generate ATP by respiration","They digest worn-out organelles"],"correctIndex":0,"acceptedAnswer":"They synthesise proteins from amino acids","explanation":"Ribosomes synthesise proteins from amino acids. The nucleus stores DNA, and mitochondria produce ATP by respiration. See page 14.","pageIndex":13,"highlight":{"x":0.08,"y":0.10,"w":0.38,"h":0.019}}';
     const tf =
         '{"kind":"trueFalse","prompt":"Mitochondria generate ATP through cellular respiration in animal cells.","choices":["True","False"],"correctIndex":0,"acceptedAnswer":"True","explanation":"Mitochondria generate ATP through cellular respiration. That pathway oxidises fuel molecules at the inner mitochondrial membrane. See page 15.","pageIndex":14,"highlight":{"x":0.08,"y":0.18,"w":0.38,"h":0.019}}';
+    const ident =
+        '{"kind":"identification","prompt":"What is the marked structure?","choices":[],"correctIndex":0,"acceptedAnswer":"Golgi apparatus","explanation":"The marked stack of flattened membrane sacs beside the nucleus is the Golgi apparatus, which packages proteins into vesicles. The rough ER, labelled to its left, is studded with ribosomes instead. See page 14.","pageIndex":13,"highlight":{"x":0.44,"y":0.31,"w":0.07,"h":0.06}}';
     const sa =
         '{"kind":"shortAnswer","prompt":"What do you call the organelle that packages proteins for transport across the membrane?","choices":[],"correctIndex":0,"acceptedAnswer":"Golgi apparatus","explanation":"The Golgi apparatus packages proteins and lipids into vesicles for delivery to other organelles or the cell surface. Cargo typically arrives from the rough endoplasmic reticulum, which synthesises those proteins. See page 14.","pageIndex":13,"highlight":{"x":0.08,"y":0.42,"w":0.38,"h":0.019}}';
 
@@ -309,6 +333,9 @@ ${additionalInstructions != null ? '\nAdditional instructions: $additionalInstru
     if (kinds.contains('shortAnswer')) {
       examples.add(sa);
     }
+    if (kinds.contains('identification')) {
+      examples.add(ident);
+    }
     if (examples.isEmpty) {
       examples.addAll([mc1, mc2]);
     }
@@ -318,6 +345,13 @@ ${additionalInstructions != null ? '\nAdditional instructions: $additionalInstru
   Future<GeminiTextResult> _generateParts(
     List<Map<String, dynamic>> parts,
   ) async {
+    // Server first. The Worker holds the key, caches identical work, and stops
+    // when the month's budget is gone — none of which the client can do. The
+    // direct path below stays only for a build with no Worker configured, and
+    // ships a key inside the bundle, so it is not the one to prefer.
+    if (aiGatewayAvailable) {
+      return _generateViaGateway(parts);
+    }
     Object? lastError;
     for (final model in {_modelName, ..._kFallbackModels}) {
       for (final useSearch in [true, false]) {
@@ -335,6 +369,56 @@ ${additionalInstructions != null ? '\nAdditional instructions: $additionalInstru
       }
     }
     throw StateError('Gemini request failed: $lastError');
+  }
+
+  /// Sends the same content to the Worker instead of to Google.
+  ///
+  /// Gemini's parts list is flattened back into one prompt plus images: the
+  /// gateway is vendor-neutral by design, so it takes text and pictures rather
+  /// than any one provider's request shape.
+  Future<GeminiTextResult> _generateViaGateway(
+    List<Map<String, dynamic>> parts,
+  ) async {
+    final prompt = StringBuffer();
+    final images = <AiGatewayImage>[];
+    for (final part in parts) {
+      final text = part['text'];
+      if (text is String) {
+        prompt.writeln(text);
+        continue;
+      }
+      final inline = part['inlineData'];
+      if (inline is Map) {
+        final data = inline['data'];
+        final mime = inline['mimeType'];
+        if (data is String && mime is String) {
+          images.add(
+            AiGatewayImage(bytes: base64Decode(data), mimeType: mime),
+          );
+        }
+      }
+    }
+    try {
+      final result = await (_gateway ??= AiGatewayClient()).generate(
+        prompt: prompt.toString(),
+        images: images,
+        // The old direct call asked for 65536; the gateway caps this server
+        // side, and a smaller ceiling is also a smaller bill.
+        maxOutputTokens: 16384,
+        operation: 'quiz',
+      );
+      return GeminiTextResult(
+        text: result.text,
+        // The gateway reports cost rather than raw token counts, and nothing
+        // downstream reads these beyond logging.
+        promptTokenCount: 0,
+        candidatesTokenCount: 0,
+      );
+    } on AiGatewayException catch (e) {
+      // Preserved as a StateError so existing quiz error handling — including
+      // the offline queue — keeps working unchanged.
+      throw StateError(e.message);
+    }
   }
 
   Future<GeminiTextResult> _generateWithModel(

@@ -15,7 +15,7 @@ import 'billing_plan.dart';
 import 'entitlements.dart';
 import 'premium_providers.dart';
 
-enum PayMongoMethod { card, gcash, paymaya }
+enum PayMongoMethod { card, gcash, paymaya, qrph }
 
 /// Legacy alias — prefer [PayMongoMethod].
 typedef PayMongoWallet = PayMongoMethod;
@@ -25,18 +25,21 @@ extension PayMongoMethodApi on PayMongoMethod {
         PayMongoMethod.card => 'card',
         PayMongoMethod.gcash => 'gcash',
         PayMongoMethod.paymaya => 'paymaya',
+        PayMongoMethod.qrph => 'qrph',
       };
 
   String get label => switch (this) {
         PayMongoMethod.card => 'Card',
         PayMongoMethod.gcash => 'GCash',
         PayMongoMethod.paymaya => 'Maya',
+        PayMongoMethod.qrph => 'QR Ph',
       };
 
   String get subtitle => switch (this) {
         PayMongoMethod.card => 'Visa · Mastercard · JCB',
         PayMongoMethod.gcash => '',
         PayMongoMethod.paymaya => '',
+        PayMongoMethod.qrph => 'Any bank or e-wallet app',
       };
 }
 
@@ -45,11 +48,15 @@ class PayMongoEntitlement {
     required this.isPremium,
     this.plan,
     this.expiresAt,
+    this.method,
   });
 
   final bool isPremium;
   final BillingPlan? plan;
   final DateTime? expiresAt;
+
+  /// How the active term was paid for, when known.
+  final PayMongoMethod? method;
 
   factory PayMongoEntitlement.fromJson(Map<String, dynamic> json) {
     final planRaw = json['plan'] as String?;
@@ -57,23 +64,105 @@ class PayMongoEntitlement {
         ? null
         : BillingPlan.values.asNameMap()[planRaw];
     final expiresRaw = json['expiresAt'] as String?;
+    final walletRaw = json['wallet'] as String?;
     return PayMongoEntitlement(
       isPremium: json['isPremium'] as bool? ?? false,
       plan: plan,
       expiresAt:
           expiresRaw == null ? null : DateTime.tryParse(expiresRaw),
+      method: switch (walletRaw) {
+        'card' => PayMongoMethod.card,
+        'gcash' => PayMongoMethod.gcash,
+        'paymaya' => PayMongoMethod.paymaya,
+        'qrph' => PayMongoMethod.qrph,
+        _ => null,
+      },
     );
   }
+}
+
+/// Server-reported state of one payment intent.
+///
+/// `unknown` means "ask again" (PayMongo hiccup, or a card checkout session
+/// whose intent does not exist yet) — never treat it as a failure.
+enum PayMongoPaymentStatus { paid, pending, failed, unknown }
+
+class PayMongoStatus {
+  const PayMongoStatus({
+    required this.status,
+    required this.entitlement,
+  });
+
+  final PayMongoPaymentStatus status;
+  final PayMongoEntitlement entitlement;
+
+  bool get isPaid => status == PayMongoPaymentStatus.paid;
+
+  factory PayMongoStatus.fromJson(Map<String, dynamic> json) {
+    return PayMongoStatus(
+      status: switch (json['status'] as String?) {
+        'paid' => PayMongoPaymentStatus.paid,
+        'pending' => PayMongoPaymentStatus.pending,
+        'failed' => PayMongoPaymentStatus.failed,
+        _ => PayMongoPaymentStatus.unknown,
+      },
+      entitlement: PayMongoEntitlement.fromJson(json),
+    );
+  }
+}
+
+/// One settled payment from the worker's ledger.
+class PayMongoPayment {
+  const PayMongoPayment({
+    required this.plan,
+    required this.amountPhp,
+    required this.paidAt,
+    this.method,
+    this.paymentIntentId,
+  });
+
+  final BillingPlan plan;
+  final double amountPhp;
+  final DateTime paidAt;
+  final PayMongoMethod? method;
+  final String? paymentIntentId;
+
+  factory PayMongoPayment.fromJson(Map<String, dynamic> json) {
+    return PayMongoPayment(
+      plan: BillingPlan.values.asNameMap()[json['plan'] as String? ?? ''] ??
+          BillingPlan.none,
+      amountPhp: ((json['amountCentavos'] as num?)?.toDouble() ?? 0) / 100,
+      paidAt:
+          DateTime.tryParse(json['paidAt'] as String? ?? '') ?? DateTime.now(),
+      method: switch (json['method'] as String?) {
+        'card' => PayMongoMethod.card,
+        'gcash' => PayMongoMethod.gcash,
+        'paymaya' => PayMongoMethod.paymaya,
+        'qrph' => PayMongoMethod.qrph,
+        _ => null,
+      },
+      paymentIntentId: json['paymentIntentId'] as String?,
+    );
+  }
+
+  String get statusLabel =>
+      method == null ? 'Paid' : 'Paid · ${method!.label}';
 }
 
 class PayMongoCheckout {
   const PayMongoCheckout({
     this.redirectUrl,
+    this.qrImageUrl,
     this.paymentIntentId,
     this.granted = false,
   });
 
+  /// Set for redirect methods (card, GCash, Maya) — a page to open.
   final String? redirectUrl;
+
+  /// Set for QR Ph only — a base64 data URI of the code to display.
+  final String? qrImageUrl;
+
   final String? paymentIntentId;
   final bool granted;
 }
@@ -143,6 +232,17 @@ final payMongoSyncProvider = Provider<void>((ref) {
   ref.onDispose(timer.cancel);
 });
 
+/// The signed-in user's payment history, straight from the worker.
+///
+/// Auto-disposed so reopening Billing history refetches instead of showing a
+/// cached list from an earlier session.
+final payMongoPaymentsProvider =
+    FutureProvider.autoDispose<List<PayMongoPayment>>((ref) async {
+  final service = ref.watch(payMongoBillingServiceProvider);
+  if (service == null) return const [];
+  return service.fetchPayments();
+});
+
 /// Refreshes PayMongo premium state from the worker (safe from widgets & providers).
 final payMongoEntitlementRefreshProvider = Provider<Future<void> Function()>(
   (ref) {
@@ -175,6 +275,7 @@ Future<void> applyPayMongoEntitlement(
     await ref.read(billingPlanProvider.notifier).syncFromPayMongo(
           plan: entitlement.plan!,
           expiresAt: entitlement.expiresAt,
+          method: entitlement.method?.apiValue,
         );
   } else {
     await ref.read(billingPlanProvider.notifier).clearLocalPremium(force: true);
@@ -245,6 +346,7 @@ class PayMongoBillingService {
     return PayMongoCheckout(
       granted: map['granted'] == true,
       redirectUrl: map['redirectUrl'] as String?,
+      qrImageUrl: map['qrImageUrl'] as String?,
       paymentIntentId: map['paymentIntentId'] as String?,
     );
   }
@@ -261,6 +363,43 @@ class PayMongoBillingService {
       throw StateError(message ?? 'Entitlement check failed.');
     }
     return PayMongoEntitlement.fromJson(body as Map<String, dynamic>);
+  }
+
+  /// Asks the worker whether [paymentIntentId] has been paid.
+  ///
+  /// The worker is the only thing that decides this — it retrieves the intent
+  /// from PayMongo and grants premium itself. This call cannot fake a payment.
+  Future<PayMongoStatus> fetchPaymentStatus(String paymentIntentId) async {
+    final headers = await _authHeaders();
+    final response = await _client.get(
+      _uri('/billing/status?paymentIntentId='
+          '${Uri.encodeQueryComponent(paymentIntentId)}'),
+      headers: headers,
+    );
+    final body = jsonDecode(response.body);
+    if (response.statusCode >= 400) {
+      final message = body is Map ? body['error'] as String? : null;
+      throw StateError(message ?? 'Payment check failed.');
+    }
+    return PayMongoStatus.fromJson(body as Map<String, dynamic>);
+  }
+
+  /// The signed-in user's own settled payments, newest first.
+  Future<List<PayMongoPayment>> fetchPayments() async {
+    final headers = await _authHeaders();
+    final response = await _client.get(
+      _uri('/billing/payments'),
+      headers: headers,
+    );
+    final body = jsonDecode(response.body);
+    if (response.statusCode >= 400) {
+      final message = body is Map ? body['error'] as String? : null;
+      throw StateError(message ?? 'Could not load payments.');
+    }
+    final list = (body as Map<String, dynamic>)['payments'] as List<dynamic>?;
+    return (list ?? [])
+        .map((e) => PayMongoPayment.fromJson(e as Map<String, dynamic>))
+        .toList();
   }
 
   Future<void> markPendingCheckout(String paymentIntentId) async {

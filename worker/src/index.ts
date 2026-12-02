@@ -14,13 +14,17 @@
  */
 
 import { requireUid } from './auth';
+import { handleAiGenerate, handleAiUsage } from './ai/gateway';
 import { handleAdmin } from './admin';
 import { handleAuthProxy } from './neon-auth-proxy';
 import { handleUserTelemetry } from './user-telemetry';
+import { deleteDeviceToken, saveDeviceToken } from './notifications';
 import {
   handleBillingCheckout,
   handleBillingEntitlement,
+  handleBillingPayments,
   handleBillingReturn,
+  handleBillingStatus,
   handleBillingWebhook,
   handleBillingVoucherValidate,
   payMongoConfigured,
@@ -39,6 +43,8 @@ export interface Env {
   NEON_PROJECT_ID?: string;
   NEON_BRANCH_ID?: string;
   NEON_API_KEY?: string;
+  /** Firebase service-account JSON, for FCM push. Optional. */
+  FIREBASE_SERVICE_ACCOUNT?: string;
   /** PayMongo secret API key — set via `wrangler secret put PAYMONGO_SECRET_KEY`. */
   PAYMONGO_SECRET_KEY?: string;
   /** PayMongo webhook signing secret — `wrangler secret put PAYMONGO_WEBHOOK_SECRET`. */
@@ -47,6 +53,34 @@ export interface Env {
   AUTH_REDIRECT_ALLOWLIST?: string;
   /** Bootstrap super-admin Neon Auth user ids (comma-separated). */
   ADMIN_UIDS?: string;
+
+  // ---- AI gateway ---------------------------------------------------
+  /** Usage and budget counters. Without it, spending is untracked. */
+  AI_USAGE?: D1Database;
+  /** Workers AI binding — the free-tier first choice. */
+  AI?: { run: (model: string, input: unknown) => Promise<unknown> };
+  /** Never sent to the client; the app calls /ai/generate instead. */
+  GEMINI_API_KEY?: string;
+  OPENROUTER_API_KEY?: string;
+  AI_TEXT_PROVIDER?: string;
+  AI_TEXT_MODEL?: string;
+  AI_VISION_PROVIDER?: string;
+  AI_VISION_MODEL?: string;
+  AI_FALLBACK_PROVIDER?: string;
+  AI_FALLBACK_MODEL?: string;
+  AI_PREMIUM_PROVIDER?: string;
+  AI_PREMIUM_MODEL?: string;
+  AI_QUALITY?: string;
+  AI_PROMPT_VERSION?: string;
+  AI_CACHE_ENABLED?: string;
+  AI_CACHE_SCOPE?: string;
+  ENABLE_IMAGE_GENERATION?: string;
+  MONTHLY_AI_BUDGET?: string;
+  WARNING_BUDGET?: string;
+  MAX_AI_REQUESTS_PER_USER?: string;
+  MAX_VISION_REQUESTS_PER_USER?: string;
+  MAX_QUESTIONS_PER_GENERATION?: string;
+  MAX_DOCUMENT_PROCESSING_MB?: string;
 }
 
 const CORS_HEADERS: Record<string, string> = {
@@ -82,6 +116,12 @@ export default {
     // ---- Billing (PayMongo) -----------------------------------------
     if (url.pathname.startsWith('/billing/')) {
       return handleBilling(request, env, url);
+    }
+
+    // ---- AI gateway --------------------------------------------------
+    // The only route allowed to hold a model vendor's key.
+    if (url.pathname.startsWith('/ai/')) {
+      return handleAiRoutes(request, env, url);
     }
 
     const key = url.searchParams.get('key');
@@ -204,6 +244,33 @@ async function handleUserRoutes(
   url: URL,
 ): Promise<Response> {
   try {
+    const route = `${request.method} ${url.pathname}`;
+
+    // Device push tokens. Registered by the app after the user allows
+    // notifications, and deleted on sign-out so a shared phone does not keep
+    // receiving the previous account's pushes.
+    if (route === 'POST /user/devices' || route === 'DELETE /user/devices') {
+      const uid = await requireUid(request, env);
+      const body = (await request.json()) as {
+        token?: string;
+        platform?: string;
+      };
+      const token = body.token?.trim();
+      if (!token) return withCors(json({ error: 'Missing token.' }, 400));
+
+      if (request.method === 'DELETE') {
+        await deleteDeviceToken(env.BUCKET, uid, token);
+        return withCors(json({ ok: true }));
+      }
+
+      const platform =
+        body.platform === 'ios' || body.platform === 'web'
+          ? body.platform
+          : 'android';
+      await saveDeviceToken(env.BUCKET, uid, token, platform);
+      return withCors(json({ ok: true }));
+    }
+
     return withCors(await handleUserTelemetry(request, env, url));
   } catch (e) {
     const message = (e as Error).message;
@@ -233,6 +300,27 @@ async function handleAdminRoutes(
   }
 }
 
+async function handleAiRoutes(
+  request: Request,
+  env: Env,
+  url: URL,
+): Promise<Response> {
+  try {
+    switch (`${request.method} ${url.pathname}`) {
+      case 'POST /ai/generate':
+        return withCors(await handleAiGenerate(request, env));
+      case 'GET /ai/usage':
+        return withCors(await handleAiUsage(request, env));
+      default:
+        return withCors(json({ error: 'Not found' }, 404));
+    }
+  } catch (e) {
+    const message = (e as Error).message;
+    const status = message.includes('Authorization') ? 401 : 500;
+    return withCors(json({ error: message }, status));
+  }
+}
+
 async function handleBilling(
   request: Request,
   env: Env,
@@ -248,7 +336,7 @@ async function handleBilling(
           json({
             paymongo: payMongoConfigured(env),
             wallets: ['card', 'gcash', 'paymaya'],
-            methods: ['card', 'gcash', 'paymaya'],
+            methods: ['card', 'gcash', 'paymaya', 'qrph'],
           }),
         );
 
@@ -263,6 +351,22 @@ async function handleBilling(
         return withCors(
           await handleBillingCheckout(request, env, uid, origin),
         );
+      }
+
+      case 'GET /billing/status': {
+        const uid = await requireUid(request, env);
+        return withCors(
+          await handleBillingStatus(
+            env,
+            uid,
+            url.searchParams.get('paymentIntentId'),
+          ),
+        );
+      }
+
+      case 'GET /billing/payments': {
+        const uid = await requireUid(request, env);
+        return withCors(await handleBillingPayments(env, uid));
       }
 
       case 'GET /billing/entitlement': {
