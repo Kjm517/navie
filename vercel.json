@@ -3,9 +3,9 @@
 
   "//": "Flutter web cannot be built by Vercel's builders. This project is deployed manually from vercel_out/ (see scripts/build-web.sh). That directory is gitignored, so a git-triggered build from this repo publishes an EMPTY site over the real one. Disabling git deployments is what stops that.",
 
+  "//2": "false, not { main: false }: the per-branch form only covered main, so every pull request branch still triggered a build Vercel cannot do, and each PR carried a permanently red Vercel check that could never go green. No branch here is deployable from git, so none of them should try.",
+
   "git": {
-    "deploymentEnabled": {
-      "main": false
-    }
+    "deploymentEnabled": false
   }
 }
