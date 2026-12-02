@@ -1,0 +1,594 @@
+/**
+ * `/auth/*` — the app's auth surface, proxying Managed Better Auth.
+ *
+ * ## Why this exists
+ *
+ * Managed Better Auth hands out an **opaque HttpOnly cookie**
+ * (`__Secure-neon-auth.session_token`, `SameSite=None`), while the Neon Data
+ * API wants `Authorization: Bearer <jwt>`. Neon documents getting that JWT
+ * only through its JavaScript SDK. A Flutter client has no JS, cannot hold a
+ * `SameSite=None` cookie jar sanely across web and mobile, and would have to
+ * reimplement the OAuth popup/iframe dance.
+ *
+ * So the cookie stops here. The app speaks a small, boring JSON protocol to
+ * this Worker and gets back a plain bearer token it can put straight on a Data
+ * API call. Everything undocumented about Neon Auth is now contained in one
+ * function — `resolveJwt` — instead of spread through the app.
+ *
+ * ## Protocol
+ *
+ *   POST /auth/sign-up        {email, password, name?}  -> Session
+ *   POST /auth/sign-in        {email, password}         -> Session
+ *   POST /auth/refresh        {session_token}           -> Session
+ *   POST /auth/sign-out       {session_token}           -> {ok:true}
+ *   POST /auth/password-reset {email, redirect?}        -> {ok:true}
+ *   POST /auth/google/start   {redirect}                -> {url}
+ *   GET  /auth/google/finish?state=…                    -> 302, tokens in #fragment
+ *
+ * `Session` is `{access_token, expires_at, session_token, user}`. The app keeps
+ * `session_token` (long-lived, opaque) and re-requests `access_token` (short,
+ * a JWT) whenever it is close to expiry.
+ *
+ * ## Stateless on purpose
+ *
+ * This Worker stores nothing. The app holds the session token and presents it;
+ * we replay it to Better Auth as a cookie. No KV, no Durable Object, nothing
+ * to expire or migrate.
+ */
+
+import { normalizeAuthBaseUrl } from './auth';
+
+export interface AuthProxyEnv {
+  NEON_AUTH_BASE_URL: string;
+  /**
+   * Comma-separated allowlist of redirect prefixes for OAuth returns, e.g.
+   * `notably://auth,https://notably.app,http://localhost:`.
+   *
+   * Load-bearing for security: `/auth/google/finish` sends tokens back in the
+   * URL fragment, so an unvalidated `redirect` would turn this route into a
+   * token exfiltration endpoint for anyone who can get a user to click a link.
+   */
+  AUTH_REDIRECT_ALLOWLIST?: string;
+}
+
+/** The cookie Managed Better Auth sets for a session. */
+const SESSION_COOKIE = '__Secure-neon-auth.session_token';
+
+/** Non-secure variant, which a localhost/dev instance may use instead. */
+const SESSION_COOKIE_DEV = 'neon-auth.session_token';
+
+interface SessionPayload {
+  access_token: string;
+  expires_at: number;
+  session_token: string;
+  user: {
+    id: string;
+    email?: string;
+    name?: string;
+    image?: string;
+    /** ISO 8601. Lets the app tell a first OAuth sign-in from a returning one. */
+    created_at?: string;
+  };
+}
+
+export async function handleAuthProxy(
+  request: Request,
+  env: AuthProxyEnv,
+  url: URL,
+): Promise<Response> {
+  const base = normalizeAuthBaseUrl(env.NEON_AUTH_BASE_URL);
+  if (!base) {
+    return json({ error: 'NEON_AUTH_BASE_URL is not configured.' }, 503);
+  }
+
+  const route = `${request.method} ${url.pathname}`;
+  switch (route) {
+    case 'POST /auth/sign-up':
+      return signUp(request, base);
+    case 'POST /auth/sign-in':
+      return signIn(request, base);
+    case 'POST /auth/refresh':
+      return refresh(request, base);
+    case 'POST /auth/sign-out':
+      return signOut(request, base);
+    case 'POST /auth/password-reset':
+      return passwordReset(request, base, env);
+    case 'POST /auth/google/start':
+      return googleStart(request, base, env, url);
+    case 'GET /auth/google/finish':
+      return googleFinish(request, base, env, url);
+    default:
+      return json({ error: 'Not found' }, 404);
+  }
+}
+
+// ---- Email + password ------------------------------------------------------
+
+async function signUp(request: Request, base: string): Promise<Response> {
+  const body = await readJson(request);
+  const email = String(body.email ?? '').trim().toLowerCase();
+  const password = String(body.password ?? '');
+  const name = String(body.name ?? '').trim();
+  if (!email || !password) {
+    return json({ error: 'email and password are required.' }, 400);
+  }
+
+  const res = await fetch(`${base}/sign-up/email`, {
+    method: 'POST',
+    headers: jsonHeaders(),
+    body: JSON.stringify({ email, password, name: name || email }),
+  });
+  return sessionFrom(res, base, 'sign-up');
+}
+
+async function signIn(request: Request, base: string): Promise<Response> {
+  const body = await readJson(request);
+  const email = String(body.email ?? '').trim().toLowerCase();
+  const password = String(body.password ?? '');
+  if (!email || !password) {
+    return json({ error: 'email and password are required.' }, 400);
+  }
+
+  const res = await fetch(`${base}/sign-in/email`, {
+    method: 'POST',
+    headers: jsonHeaders(),
+    body: JSON.stringify({ email, password }),
+  });
+  return sessionFrom(res, base, 'sign-in');
+}
+
+/**
+ * Mints a fresh JWT for a session the app already holds.
+ *
+ * This is the hot path: a JWT is short-lived and the app calls here whenever
+ * one is close to expiry, so it must not require the password again.
+ */
+async function refresh(request: Request, base: string): Promise<Response> {
+  const body = await readJson(request);
+  const sessionToken = String(body.session_token ?? '').trim();
+  if (!sessionToken) return json({ error: 'session_token is required.' }, 400);
+
+  const resolved = await resolveJwt(base, sessionToken);
+  if (!resolved) {
+    // Treated as "sign in again", not as a server error: an expired or revoked
+    // session is the ordinary reason to land here.
+    return json({ error: 'Session is no longer valid.' }, 401);
+  }
+  return json(withSessionToken(resolved, sessionToken));
+}
+
+async function signOut(request: Request, base: string): Promise<Response> {
+  const body = await readJson(request);
+  const sessionToken = String(body.session_token ?? '').trim();
+  if (sessionToken) {
+    try {
+      await fetch(`${base}/sign-out`, {
+        method: 'POST',
+        headers: { ...jsonHeaders(), Cookie: cookieHeader(sessionToken) },
+        body: '{}',
+      });
+    } catch (e) {
+      // The app drops its local session either way. Failing here would leave
+      // the UI stuck looking signed in, which is strictly worse than a
+      // server-side session that expires on its own.
+      console.error('sign-out upstream failed:', e);
+    }
+  }
+  return json({ ok: true });
+}
+
+async function passwordReset(
+  request: Request,
+  base: string,
+  env: AuthProxyEnv,
+): Promise<Response> {
+  const body = await readJson(request);
+  const email = String(body.email ?? '').trim().toLowerCase();
+  if (!email) return json({ error: 'email is required.' }, 400);
+
+  const redirect = String(body.redirect ?? '').trim();
+  const redirectTo = redirect && isAllowedRedirect(redirect, env)
+    ? redirect
+    : undefined;
+
+  const res = await fetch(`${base}/request-password-reset`, {
+    method: 'POST',
+    headers: jsonHeaders(),
+    body: JSON.stringify({ email, redirectTo }),
+  });
+
+  // Deliberately not surfacing upstream failure detail: whether an address has
+  // an account is not something this endpoint should confirm to a caller.
+  if (!res.ok) {
+    console.error(
+      `password reset upstream returned ${res.status}:`,
+      await res.text(),
+    );
+  }
+  return json({ ok: true });
+}
+
+// ---- Google ----------------------------------------------------------------
+
+/**
+ * Starts Google sign-in and returns the URL for the app to open.
+ *
+ * `callbackURL` points at `/auth/google/finish` on this Worker, carrying the
+ * app's own redirect so the finish handler knows where to send the tokens.
+ * Google only ever sees a stable HTTPS URL, which is what it will accept — a
+ * custom mobile scheme as a Better Auth trusted redirect is undocumented.
+ */
+async function googleStart(
+  request: Request,
+  base: string,
+  env: AuthProxyEnv,
+  url: URL,
+): Promise<Response> {
+  const body = await readJson(request);
+  const redirect = String(body.redirect ?? '').trim();
+  if (!redirect) return json({ error: 'redirect is required.' }, 400);
+  if (!isAllowedRedirect(redirect, env)) {
+    return json({ error: 'That redirect is not allowed.' }, 400);
+  }
+
+  const finish = new URL('/auth/google/finish', url.origin);
+  finish.searchParams.set('redirect', redirect);
+
+  const res = await fetch(`${base}/sign-in/social`, {
+    method: 'POST',
+    headers: jsonHeaders(),
+    body: JSON.stringify({
+      provider: 'google',
+      callbackURL: finish.toString(),
+    }),
+  });
+
+  const payload = (await res.json().catch(() => ({}))) as {
+    url?: string;
+    redirect?: string;
+    message?: string;
+  };
+  if (!res.ok || !payload.url) {
+    return json(
+      { error: payload.message ?? `Could not start Google sign-in (${res.status}).` },
+      502,
+    );
+  }
+  return json({ url: payload.url });
+}
+
+/**
+ * Where Better Auth lands after Google. Converts the cookie it just set into
+ * tokens and bounces to the app.
+ *
+ * Tokens travel in the URL **fragment**, never the query string: a fragment is
+ * not sent to servers and does not end up in access logs or `Referer`.
+ */
+async function googleFinish(
+  request: Request,
+  base: string,
+  env: AuthProxyEnv,
+  url: URL,
+): Promise<Response> {
+  const redirect = url.searchParams.get('redirect') ?? '';
+  if (!redirect || !isAllowedRedirect(redirect, env)) {
+    return json({ error: 'That redirect is not allowed.' }, 400);
+  }
+
+  const sessionToken = sessionTokenFromRequest(request);
+  if (!sessionToken) {
+    return redirectWithFragment(redirect, {
+      error: 'no_session',
+    });
+  }
+
+  const resolved = await resolveJwt(base, sessionToken);
+  if (!resolved) {
+    return redirectWithFragment(redirect, { error: 'no_token' });
+  }
+
+  return redirectWithFragment(redirect, {
+    session_token: sessionToken,
+    access_token: resolved.access_token,
+    expires_at: String(resolved.expires_at),
+  });
+}
+
+function redirectWithFragment(
+  redirect: string,
+  params: Record<string, string>,
+): Response {
+  const fragment = new URLSearchParams(params).toString();
+  return new Response(null, {
+    status: 302,
+    headers: { Location: `${redirect}#${fragment}` },
+  });
+}
+
+/** Prefix match against the allowlist. Empty allowlist denies everything. */
+function isAllowedRedirect(redirect: string, env: AuthProxyEnv): boolean {
+  const allowed = (env.AUTH_REDIRECT_ALLOWLIST ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (allowed.length === 0) return false;
+  return allowed.some((prefix) => redirect.startsWith(prefix));
+}
+
+// ---- The one undocumented bit ----------------------------------------------
+
+/**
+ * Gets a Data API JWT for an existing session.
+ *
+ * **This is the function the Phase 0 spike exists to confirm.** Neon documents
+ * the JWT as `session.access_token` *in the JS SDK response*, and mentions a
+ * `Set-Auth-Jwt` header on `GET /get-session`, but never writes down the raw
+ * HTTP contract. Rather than bet on one shape, this tries each plausible place
+ * in turn and logs which one worked, so the first real run tells us the answer
+ * and the rest of the system never has to care.
+ *
+ * Returns null when the session is simply not valid any more — the caller
+ * turns that into a 401, not a 500.
+ */
+async function resolveJwt(
+  base: string,
+  sessionToken: string,
+): Promise<{ access_token: string; expires_at: number; user: SessionPayload['user'] } | null> {
+  const res = await fetch(`${base}/get-session`, {
+    headers: {
+      Accept: 'application/json',
+      Cookie: cookieHeader(sessionToken),
+    },
+  });
+
+  if (res.status === 401 || res.status === 403) return null;
+  if (!res.ok) {
+    throw new Error(`get-session failed (${res.status}): ${await res.text()}`);
+  }
+
+  // 1. The documented-ish response header.
+  const headerJwt = res.headers.get('Set-Auth-Jwt');
+
+  const body = (await res.json().catch(() => null)) as
+    | {
+        session?: { access_token?: string; token?: string; expiresAt?: string };
+        user?: {
+          id?: string;
+          email?: string;
+          name?: string;
+          image?: string;
+          createdAt?: string;
+        };
+        access_token?: string;
+        token?: string;
+      }
+    | null;
+  if (!body) return null;
+
+  // 2-4. The shapes the SDK is documented to expose.
+  const jwt =
+    headerJwt ||
+    body.session?.access_token ||
+    body.access_token ||
+    body.session?.token ||
+    body.token;
+
+  if (!jwt) {
+    throw new Error(
+      'Neon Auth returned a session but no JWT. Checked the Set-Auth-Jwt header ' +
+        'and session.access_token / access_token / session.token / token. ' +
+        'Re-check the Data API token contract (docs/neon-migration.md, Phase 0 step 3).',
+    );
+  }
+  if (!headerJwt) {
+    console.log('resolveJwt: JWT came from the response body, not Set-Auth-Jwt.');
+  }
+
+  const user = body.user;
+  if (!user?.id) {
+    // A session with no user is not something to paper over: every downstream
+    // uid — R2 prefix, entitlement, RLS row — comes from this id.
+    throw new Error('Neon Auth session has no user id.');
+  }
+
+  return {
+    access_token: jwt,
+    expires_at: expiryOf(jwt, body.session?.expiresAt),
+    user: {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      image: user.image,
+      created_at: user.createdAt,
+    },
+  };
+}
+
+/**
+ * When the app should come back for a new token.
+ *
+ * Read from the JWT's own `exp` where possible — that is the only value the
+ * Data API actually enforces. The session's `expiresAt` is a different and
+ * much longer clock, so using it would have the app sail past token expiry.
+ */
+function expiryOf(jwt: string, sessionExpiresAt?: string): number {
+  const parts = jwt.split('.');
+  if (parts.length >= 2) {
+    try {
+      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const claims = JSON.parse(atob(padded)) as { exp?: number };
+      if (typeof claims.exp === 'number') return claims.exp;
+    } catch {
+      // Fall through — an unreadable payload still had a valid signature
+      // upstream, so this is about scheduling, not trust.
+    }
+  }
+  if (sessionExpiresAt) {
+    const ms = Date.parse(sessionExpiresAt);
+    if (!Number.isNaN(ms)) return Math.floor(ms / 1000);
+  }
+  // Conservative: ask again in five minutes rather than assume an hour.
+  return Math.floor(Date.now() / 1000) + 300;
+}
+
+// ---- Plumbing --------------------------------------------------------------
+
+/** Turns an upstream sign-in/sign-up response into our Session payload. */
+async function sessionFrom(
+  res: Response,
+  base: string,
+  what: string,
+): Promise<Response> {
+  const raw = await res.text();
+  const body = (() => {
+    try {
+      return JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return {} as Record<string, unknown>;
+    }
+  })();
+
+  if (!res.ok) {
+    return json({ error: friendlyError(res.status, body, what) }, res.status);
+  }
+
+  const sessionToken = sessionTokenFromSetCookie(res) ?? tokenFromBody(body);
+  if (!sessionToken) {
+    return json(
+      {
+        error:
+          `Neon Auth completed ${what} but returned no session token ` +
+          '(checked Set-Cookie and the response body).',
+      },
+      502,
+    );
+  }
+
+  const resolved = await resolveJwt(base, sessionToken);
+  if (!resolved) {
+    return json({ error: `Neon Auth ${what} produced an unusable session.` }, 502);
+  }
+  return json(withSessionToken(resolved, sessionToken));
+}
+
+function withSessionToken(
+  resolved: { access_token: string; expires_at: number; user: SessionPayload['user'] },
+  sessionToken: string,
+): SessionPayload {
+  return {
+    access_token: resolved.access_token,
+    expires_at: resolved.expires_at,
+    session_token: sessionToken,
+    user: resolved.user,
+  };
+}
+
+/** Some Better Auth configurations return the token in the body instead. */
+function tokenFromBody(body: Record<string, unknown>): string | null {
+  const direct = body['token'];
+  if (typeof direct === 'string' && direct) return direct;
+  const session = body['session'];
+  if (session && typeof session === 'object') {
+    const token = (session as { token?: unknown }).token;
+    if (typeof token === 'string' && token) return token;
+  }
+  return null;
+}
+
+function sessionTokenFromSetCookie(res: Response): string | null {
+  // `getSetCookie` is the only way to see more than one Set-Cookie; Better Auth
+  // sets several, and `headers.get` would collapse them into one string.
+  const all =
+    typeof (res.headers as { getSetCookie?: () => string[] }).getSetCookie ===
+    'function'
+      ? (res.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+      : [res.headers.get('set-cookie') ?? ''];
+
+  for (const line of all) {
+    for (const name of [SESSION_COOKIE, SESSION_COOKIE_DEV]) {
+      const match = line.match(new RegExp(`${escapeRegExp(name)}=([^;]+)`));
+      if (match?.[1]) return decodeURIComponent(match[1]);
+    }
+  }
+  return null;
+}
+
+function sessionTokenFromRequest(request: Request): string | null {
+  const cookie = request.headers.get('Cookie') ?? '';
+  for (const name of [SESSION_COOKIE, SESSION_COOKIE_DEV]) {
+    const match = cookie.match(new RegExp(`${escapeRegExp(name)}=([^;]+)`));
+    if (match?.[1]) return decodeURIComponent(match[1]);
+  }
+  return null;
+}
+
+function cookieHeader(sessionToken: string): string {
+  // Send both names; the instance ignores the one it does not use, and this
+  // avoids a round trip to discover which it is.
+  const value = encodeURIComponent(sessionToken);
+  return `${SESSION_COOKIE}=${value}; ${SESSION_COOKIE_DEV}=${value}`;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Upstream errors, reworded for a sign-in screen.
+ *
+ * Supabase needed a wall of string sniffing here because GoTrue's messages
+ * varied by version. Better Auth returns a stable `code`, so this stays a
+ * short switch — and nothing in it tells the user to go click around in a
+ * dashboard.
+ */
+function friendlyError(
+  status: number,
+  body: Record<string, unknown>,
+  what: string,
+): string {
+  const code = String(body['code'] ?? '').toUpperCase();
+  const message = String(body['message'] ?? '');
+
+  switch (code) {
+    case 'INVALID_EMAIL_OR_PASSWORD':
+    case 'INVALID_PASSWORD':
+      return 'Wrong email or password.';
+    case 'USER_ALREADY_EXISTS':
+    case 'EMAIL_ALREADY_EXISTS':
+      return 'An account already exists for that email.';
+    case 'PASSWORD_TOO_SHORT':
+      return 'Choose a stronger password (at least 8 characters).';
+    case 'INVALID_EMAIL':
+      return "That email address doesn't look right.";
+    case 'EMAIL_NOT_VERIFIED':
+      return 'Check your email to confirm the account, then sign in.';
+  }
+
+  if (status === 401 || status === 403) return 'Wrong email or password.';
+  if (status === 429) return 'Too many attempts. Wait a moment and try again.';
+  if (message) return message;
+  return `Could not complete ${what} (${status}).`;
+}
+
+async function readJson(request: Request): Promise<Record<string, unknown>> {
+  try {
+    const body = await request.json();
+    return body && typeof body === 'object'
+      ? (body as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function jsonHeaders(): Record<string, string> {
+  return { 'Content-Type': 'application/json', Accept: 'application/json' };
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}

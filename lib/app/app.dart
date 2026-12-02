@@ -11,7 +11,7 @@ import '../features/settings/paymongo_billing.dart';
 import '../features/settings/revenuecat_billing.dart';
 import '../features/settings/entitlements.dart';
 import 'design.dart';
-import 'supabase_bootstrap.dart';
+import 'neon_bootstrap.dart';
 import 'providers.dart';
 import 'router.dart';
 import 'theme.dart';
@@ -95,7 +95,7 @@ class _NotablyAppState extends ConsumerState<NotablyApp>
     ref.listen<AsyncValue<UserEntitlement>>(entitlementProvider, (prev, next) {
       next.whenData((ent) {
         if (_trialExpiredPopupShown || !ent.trialExpired) return;
-        if (supabaseReady && authState.isLoading && !_splashExpired) return;
+        if (neonReady && authState.isLoading && !_splashExpired) return;
         _trialExpiredPopupShown = true;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
@@ -110,7 +110,7 @@ class _NotablyAppState extends ConsumerState<NotablyApp>
     // splash until the state resolves, or a signed-in user flashes through
     // the sign-in screen on every cold start. Local-only runs skip this —
     // there's no session to restore there.
-    if (supabaseReady && authState.isLoading && !_splashExpired) {
+    if (neonReady && authState.isLoading && !_splashExpired) {
       return MaterialApp(
         title: 'Notably',
         debugShowCheckedModeBanner: false,

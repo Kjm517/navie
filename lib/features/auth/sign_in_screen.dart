@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../app/design.dart';
-import '../../app/supabase_bootstrap.dart';
+import '../../app/neon_bootstrap.dart';
 import '../../app/page_routes.dart';
 import '../legal/legal_copy.dart';
 import '../legal/legal_sheet.dart';
@@ -48,7 +48,17 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
     if (auth == null || !kIsWeb) return;
     if (auth.currentUser != null) return;
     final uri = Uri.base;
-    if (!uri.queryParameters.containsKey('code')) return;
+    // The Worker returns tokens in the URL *fragment*, not the query string —
+    // a fragment is never sent to a server, so the token stays out of access
+    // logs and `Referer` headers. (The Supabase flow looked for `?code=`.)
+    final params = <String, String>{
+      ...uri.queryParameters,
+      ...Uri.splitQueryString(uri.fragment),
+    };
+    if (!params.containsKey('session_token') &&
+        !params.containsKey('error')) {
+      return;
+    }
     await _run((a) async {
       final result = await a.completeOAuthRedirect(uri);
       if (result == null) {
@@ -68,7 +78,14 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
 
   AuthRepository? get _auth => ref.read(authRepositoryProvider);
 
-  Future<void> _run(Future<AuthResult> Function(AuthRepository auth) action) async {
+  /// Runs an auth action, showing busy state and handling the outcome.
+  ///
+  /// The action may resolve to null, which means "the flow is continuing
+  /// somewhere else": on web, Google sign-in navigates this page away and
+  /// completion happens on the next load, in [_finishGoogleRedirect].
+  Future<void> _run(
+    Future<AuthResult?> Function(AuthRepository auth) action,
+  ) async {
     final auth = _auth;
     if (auth == null) return;
     setState(() {
@@ -80,6 +97,9 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
         keepSignedIn: ref.read(keepSignedInProvider),
       );
       final result = await action(auth);
+      // Flow continuing elsewhere (web Google redirect) — leave the page as it
+      // is rather than navigating somewhere this user has not arrived yet.
+      if (result == null) return;
       if (result.isNewUser) {
         await ref
             .read(entitlementServiceProvider)
@@ -146,7 +166,7 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
   @override
   Widget build(BuildContext context) {
     final t = context.tokens;
-    final configured = supabaseReady;
+    final configured = neonReady;
 
     return Scaffold(
       backgroundColor: t.canvas,
@@ -790,15 +810,14 @@ class _NotConfiguredCard extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           Text(
-            supabaseError ??
-                'Supabase has not been configured for this app yet.',
+            neonError ?? 'The cloud backend has not been configured yet.',
             style: TextStyle(fontSize: 13, height: 1.5, color: t.textSecondary),
           ),
           const SizedBox(height: 8),
           Text(
-            'Your notes are safe on this device. Add SUPABASE_URL and '
-            'SUPABASE_ANON_KEY to .env (see .env.example), run '
-            'supabase/schema.sql, and accounts will become available.',
+            'Your notes are safe on this device. Add NEON_DATA_API_URL and '
+            'NEON_AUTH_BASE_URL to .env (see .env.example), run '
+            'neon/schema.sql, and accounts will become available.',
             style: TextStyle(fontSize: 12.5, height: 1.5, color: t.textMuted),
           ),
         ],

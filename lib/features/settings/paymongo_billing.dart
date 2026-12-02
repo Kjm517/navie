@@ -7,7 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../app/providers.dart';
-import '../../app/supabase_bootstrap.dart';
+import '../../app/neon_bootstrap.dart';
 import '../../core/sync/sync_providers.dart';
 import '../auth/data/auth_repository.dart';
 import '../auth/providers.dart';
@@ -101,7 +101,7 @@ final payMongoBillingServiceProvider = Provider<PayMongoBillingService?>((ref) {
     endpoint: kFileEndpoint,
     prefs: ref.watch(sharedPrefsProvider),
     idToken: () async {
-      final token = await supabaseAccessToken();
+      final token = await neonAccessToken();
       return token ?? '';
     },
   );

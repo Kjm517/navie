@@ -1,13 +1,27 @@
-/** Postgres `public.admins` via PostgREST (caller JWT + anon, or service role). */
+/**
+ * `public.admins` via the Neon Data API (PostgREST-compatible).
+ *
+ * Differences from the Supabase version this replaces:
+ *
+ *  - **No `apikey` header.** Supabase needed the anon key alongside the user's
+ *    JWT; Neon's Data API authenticates on the Bearer token alone.
+ *  - **No service-role fallback.** There is no such role on Neon. When there
+ *    is no caller token to act on behalf of, we read as the branch owner over
+ *    SQL instead (`adminRoleAsOwner`), which is a different credential with
+ *    different blast radius — so it is only used for the read-only check, and
+ *    never to satisfy a write the caller could not make themselves.
+ *  - **`admin_delete_auth_user` is gone.** Identity lives in a schema SQL does
+ *    not own. See `deleteAuthUserAndData`.
+ */
 
-import { supabaseProjectUrl } from './supabase-admin';
+import { adminRoleAsOwner, purgeUserData } from './neon-sql';
+import { deleteNeonUser, type NeonAuthAdminEnv } from './neon-auth-admin';
 
 export interface AdminsDbEnv {
-  SUPABASE_URL: string;
-  /** Public anon key — used with the caller's access token (preferred). */
-  SUPABASE_ANON_KEY?: string;
-  /** Service role — fallback / Auth Admin API only. */
-  SUPABASE_SERVICE_ROLE_KEY?: string;
+  /** Neon Data API base URL for the branch (PostgREST root). */
+  NEON_DATA_API_URL?: string;
+  /** Owner connection string — read-only fallback for the admin check. */
+  NEON_DATABASE_URL?: string;
 }
 
 export interface AdminRow {
@@ -19,37 +33,27 @@ export interface AdminRow {
 }
 
 function restBase(env: AdminsDbEnv): string {
-  return `${supabaseProjectUrl(env.SUPABASE_URL)}/rest/v1`;
+  const base = (env.NEON_DATA_API_URL ?? '').trim().replace(/\/+$/, '');
+  if (!base) {
+    throw new Error('NEON_DATA_API_URL is not configured for admins lookups.');
+  }
+  return base;
 }
 
-/** Prefer user JWT + anon key; fall back to service role. */
-function restHeaders(
-  env: AdminsDbEnv,
-  userAccessToken?: string,
-): HeadersInit {
-  const anon = env.SUPABASE_ANON_KEY?.trim();
-  const service = env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  const userToken = userAccessToken?.trim();
+function restHeaders(userAccessToken: string): HeadersInit {
+  return {
+    Authorization: `Bearer ${userAccessToken}`,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
+}
 
-  if (userToken && anon) {
-    return {
-      Authorization: `Bearer ${userToken}`,
-      apikey: anon,
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    };
+function requireToken(userAccessToken: string | undefined): string {
+  const token = userAccessToken?.trim();
+  if (!token) {
+    throw new Error('A caller access token is required for this operation.');
   }
-  if (service) {
-    return {
-      Authorization: `Bearer ${service}`,
-      apikey: service,
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    };
-  }
-  throw new Error(
-    'Set SUPABASE_ANON_KEY (wrangler.toml vars) or SUPABASE_SERVICE_ROLE_KEY for admins lookups.',
-  );
+  return token;
 }
 
 export async function getAdminRole(
@@ -57,10 +61,14 @@ export async function getAdminRole(
   uid: string,
   userAccessToken?: string,
 ): Promise<string | null> {
+  const token = userAccessToken?.trim();
+
+  // Without a caller token there is nobody to act as, so read as owner. This
+  // is the only path here that does; it returns a role and changes nothing.
+  if (!token) return adminRoleAsOwner(env.NEON_DATABASE_URL, uid);
+
   const url = `${restBase(env)}/admins?user_id=eq.${encodeURIComponent(uid)}&select=user_id,role`;
-  const res = await fetch(url, {
-    headers: restHeaders(env, userAccessToken),
-  });
+  const res = await fetch(url, { headers: restHeaders(token) });
   if (!res.ok) {
     const text = await res.text();
     throw new Error(`admins lookup failed (${res.status}): ${text}`);
@@ -81,10 +89,9 @@ export async function listAdmins(
   env: AdminsDbEnv,
   userAccessToken?: string,
 ): Promise<AdminRow[]> {
+  const token = requireToken(userAccessToken);
   const url = `${restBase(env)}/admins?select=*&order=created_at.asc`;
-  const res = await fetch(url, {
-    headers: restHeaders(env, userAccessToken),
-  });
+  const res = await fetch(url, { headers: restHeaders(token) });
   if (!res.ok) {
     const text = await res.text();
     throw new Error(`admins list failed (${res.status}): ${text}`);
@@ -102,11 +109,12 @@ export async function upsertAdmin(
   },
   userAccessToken?: string,
 ): Promise<AdminRow> {
+  const token = requireToken(userAccessToken);
   const url = `${restBase(env)}/admins?on_conflict=user_id`;
   const res = await fetch(url, {
     method: 'POST',
     headers: {
-      ...restHeaders(env, userAccessToken),
+      ...restHeaders(token),
       Prefer: 'resolution=merge-duplicates,return=representation',
     },
     body: JSON.stringify({
@@ -130,13 +138,11 @@ export async function deleteAdmin(
   uid: string,
   userAccessToken?: string,
 ): Promise<boolean> {
+  const token = requireToken(userAccessToken);
   const url = `${restBase(env)}/admins?user_id=eq.${encodeURIComponent(uid)}`;
   const res = await fetch(url, {
     method: 'DELETE',
-    headers: {
-      ...restHeaders(env, userAccessToken),
-      Prefer: 'return=representation',
-    },
+    headers: { ...restHeaders(token), Prefer: 'return=representation' },
   });
   if (!res.ok) {
     const text = await res.text();
@@ -146,32 +152,37 @@ export async function deleteAdmin(
   return rows.length > 0;
 }
 
-/** Delete an Auth user as the signed-in admin (PostgREST RPC, no service_role). */
-export async function deleteAuthUserViaRpc(
-  env: AdminsDbEnv,
+/**
+ * Deletes a user's identity, then their rows.
+ *
+ * Supabase did this in one `security definer` function that ran
+ * `delete from auth.users` and let foreign keys cascade. Neither half of that
+ * is available here: identity is in a schema we do not own, and we deliberately
+ * put no foreign keys into it.
+ *
+ * Identity goes first. If the order were reversed, a failure in the middle
+ * would leave an account that can still sign in but whose notes are gone —
+ * which looks to the user like data loss rather than a deletion that didn't
+ * finish. This way the worst case is an orphaned set of rows, invisible to
+ * everyone and cleanable by re-running the delete.
+ */
+export async function deleteAuthUserAndData(
+  env: AdminsDbEnv & NeonAuthAdminEnv,
   targetUid: string,
-  userAccessToken: string,
-): Promise<{ deleted: boolean; missing?: boolean; error?: string }> {
-  const url = `${restBase(env)}/rpc/admin_delete_auth_user`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: restHeaders(env, userAccessToken),
-    body: JSON.stringify({ target: targetUid }),
-  });
-  if (res.status === 404) {
-    return { deleted: false, missing: true };
+): Promise<{ deleted: boolean; error?: string }> {
+  const identity = await deleteNeonUser(env, targetUid);
+  if (!identity.deleted && identity.error) {
+    return { deleted: false, error: identity.error };
   }
-  if (!res.ok) {
-    const text = await res.text();
-    const missing =
-      res.status === 400 &&
-      /PGRST202|could not find the function|schema cache/i.test(text);
+
+  try {
+    await purgeUserData(env.NEON_DATABASE_URL, targetUid);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
     return {
-      deleted: false,
-      missing,
-      error: missing ? undefined : `admin_delete_auth_user failed (${res.status}): ${text}`,
+      deleted: identity.deleted,
+      error: `Identity removed, but clearing their rows failed: ${message}`,
     };
   }
-  const body = await res.json().catch(() => null);
-  return { deleted: body === true };
+  return { deleted: identity.deleted };
 }

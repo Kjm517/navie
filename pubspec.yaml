@@ -55,7 +55,10 @@ dependencies:
   pdf: ^3.12.0
   printing: ^5.14.3
   crypto: ^3.0.7
-  supabase_flutter: ^2.9.1
+  # Standalone PostgREST client for the Neon Data API. This is the package the
+  # old supabase_flutter dependency wrapped internally, which is why NeonStore
+  # could keep the previous query bodies unchanged.
+  postgrest: ^2.9.1
   http: ^1.6.0
   syncfusion_flutter_pdf: ^33.2.13
   image_picker: ^1.2.3
@@ -68,6 +71,7 @@ dependencies:
   purchases_flutter: ^10.9.1
   purchases_ui_flutter: ^10.9.1
   share_plus: ^12.0.2
+  flutter_web_auth_2: ^5.1.0
 
 dev_dependencies:
   flutter_test:

@@ -2,18 +2,77 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:postgrest/postgrest.dart';
 
-import '../../app/supabase_bootstrap.dart';
 import 'remote_store.dart';
 
-/// Postgres-backed [RemoteStore] via Supabase (RLS scoped to auth.uid()).
-class SupabaseStore implements RemoteStore {
-  SupabaseStore({required this.uid, SupabaseClient? client})
-      : _client = client ?? supabase;
+/// Postgres-backed [RemoteStore] via the Neon Data API, scoped by RLS to
+/// `auth.user_id()`.
+///
+/// Replaces `SupabaseStore`. The query bodies are deliberately the same — the
+/// Data API is PostgREST-compatible, and this talks to it with the same
+/// `postgrest` package that `supabase_flutter` wraps internally. What changed
+/// is everything around them:
+///
+///  - **The token arrives per call, not per client.** There is no
+///    `Supabase.instance` to read a session from, so the caller supplies
+///    [accessToken] and we re-authorise the client before each operation. A
+///    sync run that outlives one token therefore keeps working instead of
+///    failing halfway with 401s.
+///  - **No `apikey` header.** The Data API authenticates on the Bearer token
+///    alone.
+///  - **No Realtime.** See [watchChanges].
+class NeonStore implements RemoteStore {
+  NeonStore({
+    required this.uid,
+    required Future<String?> Function() accessToken,
+    String? dataApiUrl,
+    PostgrestClient? client,
+    this.pollInterval = const Duration(seconds: 30),
+  })  : _accessToken = accessToken,
+        _client = client ??
+            PostgrestClient(
+              _requireUrl(dataApiUrl),
+              // Ask Postgres to count nothing and return rows as JSON — the
+              // defaults are fine, but pinning Accept keeps a proxy from
+              // negotiating CSV on us.
+              headers: const {'Accept': 'application/json'},
+            );
 
+  /// The signed-in user's id. Must equal the `sub` of the token
+  /// [accessToken] returns: RLS compares rows against the *token*, while the
+  /// queries below filter on this value, so a mismatch reads as "no rows"
+  /// rather than as an error.
   final String uid;
-  final SupabaseClient _client;
+
+  final PostgrestClient _client;
+  final Future<String?> Function() _accessToken;
+
+  /// How often [watchChanges] pings. See that method for why it is a poll.
+  final Duration pollInterval;
+
+  static String _requireUrl(String? url) {
+    final trimmed = (url ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    if (trimmed.isEmpty) {
+      throw ArgumentError(
+        'NeonStore needs the Data API URL (NEON_DATA_API_URL).',
+      );
+    }
+    return trimmed;
+  }
+
+  /// Attaches a current token to the client before a request goes out.
+  ///
+  /// Cheap when the token is still valid — the supplier is expected to return
+  /// a cached one — and the one place that turns an expired session into a
+  /// clear error instead of a bare 401 from PostgREST.
+  Future<void> _authorise() async {
+    final token = await _accessToken();
+    if (token == null || token.isEmpty) {
+      throw StateError('Not signed in: no Neon Auth access token available.');
+    }
+    _client.setAuth(token);
+  }
 
   String _table(RemoteCollection collection) => switch (collection) {
         RemoteCollection.documents => 'documents',
@@ -35,14 +94,14 @@ class SupabaseStore implements RemoteStore {
     DateTime? since,
     String? parentId,
   }) async {
+    await _authorise();
     // RLS already hides other accounts, but Postgres cannot use the
     // (user_id, updated_at) indexes without the predicate spelled out, so a
     // library of any size degrades to a sequential scan on every pull.
     final out = <RemoteRecord>[];
     var from = 0;
     while (true) {
-      var query =
-          _client.from(_table(collection)).select().eq('user_id', uid);
+      var query = _client.from(_table(collection)).select().eq('user_id', uid);
       if (collection == RemoteCollection.pages && parentId != null) {
         query = query.eq('document_id', parentId);
       }
@@ -82,8 +141,8 @@ class SupabaseStore implements RemoteStore {
     return RemoteRecord(
       id: row['id'] as String,
       data: data,
-      updatedAt: _readTime(row['updated_at']) ??
-          DateTime.fromMillisecondsSinceEpoch(0),
+      updatedAt:
+          _readTime(row['updated_at']) ?? DateTime.fromMillisecondsSinceEpoch(0),
       deletedAt: _readTime(row['deleted_at']),
     );
   }
@@ -102,6 +161,7 @@ class SupabaseStore implements RemoteStore {
     String? parentId,
   }) async {
     if (records.isEmpty) return;
+    await _authorise();
     final table = _table(collection);
     final payload = <Map<String, dynamic>>[];
     for (final record in records) {
@@ -131,6 +191,7 @@ class SupabaseStore implements RemoteStore {
 
   @override
   Future<Uint8List?> fetchInk(String pageId) async {
+    await _authorise();
     final row = await _client
         .from('ink')
         .select('bytes, storage, remote_key')
@@ -148,6 +209,7 @@ class SupabaseStore implements RemoteStore {
     DateTime? since,
     int limit = 50,
   }) async {
+    await _authorise();
     var query = _client
         .from('ink')
         .select('page_id, bytes, storage, remote_key, updated_at')
@@ -170,8 +232,8 @@ class SupabaseStore implements RemoteStore {
     if (!useR2) {
       final payload = bytes;
       if (payload == null) return false;
-      // Soft cap similar to Firestore (~1 MiB); SyncEngine routes larger
-      // pages through R2 and calls again with remoteKey.
+      // Soft cap kept from the Firestore era (~1 MiB); SyncEngine routes
+      // larger pages through R2 and calls again with remoteKey.
       if (payload.lengthInBytes > 900 * 1024) {
         debugPrint(
           'Skipping ink upload for $pageId: '
@@ -180,6 +242,7 @@ class SupabaseStore implements RemoteStore {
         return false;
       }
     }
+    await _authorise();
     await _client.from('ink').upsert(
       {
         'page_id': pageId,
@@ -210,6 +273,10 @@ class SupabaseStore implements RemoteStore {
   /// decodes to zero strokes on every other device, which is what made
   /// drawings vanish after the move off Firestore. `\x...` is the one
   /// representation PostgREST round-trips intact.
+  ///
+  /// Neon reimplemented PostgREST in Rust, so this round trip is re-verified
+  /// against the Data API rather than assumed — see `neon_store_test.dart` for
+  /// the encoder and docs/neon-migration.md for the live check.
   static String encodeBytea(Uint8List bytes) {
     const hex = '0123456789abcdef';
     // Preallocated: a 900 KB page is 1.8M characters, and growing a
@@ -226,6 +293,7 @@ class SupabaseStore implements RemoteStore {
   @override
   Future<List<RemoteInk>> fetchInkForPages(List<String> pageIds) async {
     if (pageIds.isEmpty) return const [];
+    await _authorise();
     final out = <RemoteInk>[];
     // `in` travels in the URL, so a 1000-page textbook has to go in slices or
     // the request is rejected before it reaches Postgres.
@@ -266,17 +334,25 @@ class SupabaseStore implements RemoteStore {
     }
   }
 
-  Uint8List? _decodeBytes(Object? value) {
+  /// Decodes whatever the Data API hands back for a `bytea` column.
+  ///
+  /// Kept tolerant on purpose: hex (`\x…`) is what PostgREST returns today,
+  /// base64 is what a JSON-typed path would produce, and a plain int list is
+  /// what some clients do. Guessing wrong here loses strokes silently, so all
+  /// three are handled rather than asserted away.
+  static Uint8List? _decodeBytes(Object? value) {
     if (value == null) return null;
     if (value is Uint8List) return value;
     if (value is List<int>) return Uint8List.fromList(value);
     if (value is String) {
-      // PostgREST may return hex \x... or base64.
       if (value.startsWith(r'\x')) {
         final hex = value.substring(2);
+        if (hex.length.isOdd) return null;
         final out = Uint8List(hex.length ~/ 2);
         for (var i = 0; i < out.length; i++) {
-          out[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
+          final byte = int.tryParse(hex.substring(i * 2, i * 2 + 2), radix: 16);
+          if (byte == null) return null;
+          out[i] = byte;
         }
         return out;
       }
@@ -289,12 +365,18 @@ class SupabaseStore implements RemoteStore {
     return null;
   }
 
+  /// Exposed for tests: the hex/base64 decode path is what silently loses ink
+  /// when it is wrong, so it is worth asserting directly.
+  @visibleForTesting
+  static Uint8List? decodeByteaForTest(Object? value) => _decodeBytes(value);
+
   @override
   Future<RemoteRecord?> fetchById(
     RemoteCollection collection,
     String id, {
     String? parentId,
   }) async {
+    await _authorise();
     final row = await _client
         .from(_table(collection))
         .select()
@@ -304,103 +386,33 @@ class SupabaseStore implements RemoteStore {
     return _rowToRecord(row);
   }
 
+  /// Periodic "something may have changed" ping.
+  ///
+  /// The Supabase build subscribed to `postgres_changes` on all seven tables
+  /// and pinged on each. Neon has no drop-in: Neon Realtime exists, but it has
+  /// no Dart client and enabling it flips `wal_level` project-wide and restarts
+  /// every compute.
+  ///
+  /// So this is a deliberate, reversible downgrade rather than a gap.
+  /// [RemoteStore.watchChanges] already defaults to an empty stream, meaning
+  /// the engine is built to work from sync-on-resume, sync-on-local-edit and
+  /// the manual cloud tap alone — a timer is strictly better than that, at the
+  /// cost of up to [pollInterval] of latency on a second device. The upgrade
+  /// path, when that latency starts to annoy, is a Worker SSE endpoint bridging
+  /// Neon Realtime; nothing here or in SyncEngine has to change for it.
   @override
   Stream<void> watchChanges() {
     late final StreamController<void> controller;
-    RealtimeChannel? channel;
+    Timer? timer;
     controller = StreamController<void>.broadcast(
       onListen: () {
-        void ping(PostgresChangePayload _) {
+        timer = Timer.periodic(pollInterval, (_) {
           if (!controller.isClosed) controller.add(null);
-        }
-
-        channel = _client
-            .channel('notably-sync-$uid')
-            .onPostgresChanges(
-              event: PostgresChangeEvent.all,
-              schema: 'public',
-              table: 'documents',
-              filter: PostgresChangeFilter(
-                type: PostgresChangeFilterType.eq,
-                column: 'user_id',
-                value: uid,
-              ),
-              callback: ping,
-            )
-            .onPostgresChanges(
-              event: PostgresChangeEvent.all,
-              schema: 'public',
-              table: 'pages',
-              filter: PostgresChangeFilter(
-                type: PostgresChangeFilterType.eq,
-                column: 'user_id',
-                value: uid,
-              ),
-              callback: ping,
-            )
-            .onPostgresChanges(
-              event: PostgresChangeEvent.all,
-              schema: 'public',
-              table: 'elements',
-              filter: PostgresChangeFilter(
-                type: PostgresChangeFilterType.eq,
-                column: 'user_id',
-                value: uid,
-              ),
-              callback: ping,
-            )
-            .onPostgresChanges(
-              event: PostgresChangeEvent.all,
-              schema: 'public',
-              table: 'ink',
-              filter: PostgresChangeFilter(
-                type: PostgresChangeFilterType.eq,
-                column: 'user_id',
-                value: uid,
-              ),
-              callback: ping,
-            )
-            .onPostgresChanges(
-              event: PostgresChangeEvent.all,
-              schema: 'public',
-              table: 'assets',
-              filter: PostgresChangeFilter(
-                type: PostgresChangeFilterType.eq,
-                column: 'user_id',
-                value: uid,
-              ),
-              callback: ping,
-            )
-            .onPostgresChanges(
-              event: PostgresChangeEvent.all,
-              schema: 'public',
-              table: 'quizzes',
-              filter: PostgresChangeFilter(
-                type: PostgresChangeFilterType.eq,
-                column: 'user_id',
-                value: uid,
-              ),
-              callback: ping,
-            )
-            .onPostgresChanges(
-              event: PostgresChangeEvent.all,
-              schema: 'public',
-              table: 'user_prefs',
-              filter: PostgresChangeFilter(
-                type: PostgresChangeFilterType.eq,
-                column: 'user_id',
-                value: uid,
-              ),
-              callback: ping,
-            )
-            .subscribe();
+        });
       },
-      onCancel: () async {
-        final ch = channel;
-        channel = null;
-        if (ch != null) {
-          await _client.removeChannel(ch);
-        }
+      onCancel: () {
+        timer?.cancel();
+        timer = null;
       },
     );
     return controller.stream;

@@ -5,7 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../../core/sync/sync_providers.dart';
 import 'admin_auth_providers.dart';
-import 'admin_supabase.dart';
+import 'admin_neon.dart';
 import 'voucher_api.dart';
 
 // ---------------------------------------------------------------------------

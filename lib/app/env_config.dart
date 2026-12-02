@@ -17,15 +17,20 @@ class EnvConfig {
     defaultValue: '',
   );
 
-  /// Supabase project URL (no /rest/v1). Used when `.env` is not bundled (web).
-  static const supabaseUrl = String.fromEnvironment(
-    'SUPABASE_URL',
+  /// Neon Data API root for the branch (PostgREST-compatible).
+  static const neonDataApiUrl = String.fromEnvironment(
+    'NEON_DATA_API_URL',
     defaultValue: '',
   );
 
-  /// Supabase anon / publishable key.
-  static const supabaseAnonKey = String.fromEnvironment(
-    'SUPABASE_ANON_KEY',
+  /// Managed Better Auth base URL.
+  ///
+  /// The app never calls this directly — it signs in through the Worker's
+  /// `/auth/*` proxy, and the Worker verifies the resulting tokens against
+  /// this instance's JWKS. Read here only so the app can tell whether the
+  /// backend is configured at all.
+  static const neonAuthBaseUrl = String.fromEnvironment(
+    'NEON_AUTH_BASE_URL',
     defaultValue: '',
   );
 

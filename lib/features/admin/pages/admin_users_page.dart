@@ -129,8 +129,8 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
         title: Text('Delete $label?'),
         content: const Text(
           'Removes their files from R2 and drops them from this list. '
-          'If SUPABASE_SERVICE_ROLE_KEY is set on the worker, their Auth login '
-          'is deleted too. This cannot be undone.',
+          'If NEON_API_KEY is set on the worker, their Auth login is '
+          'deleted too. This cannot be undone.',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
@@ -477,8 +477,8 @@ class _UserEditorSheetState extends ConsumerState<_UserEditorSheet> {
         title: Text('Delete $label?'),
         content: const Text(
           'Removes their files from R2 and drops them from this list. '
-          'If SUPABASE_SERVICE_ROLE_KEY is set on the worker, their Auth login '
-          'is deleted too. This cannot be undone.',
+          'If NEON_API_KEY is set on the worker, their Auth login is '
+          'deleted too. This cannot be undone.',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),

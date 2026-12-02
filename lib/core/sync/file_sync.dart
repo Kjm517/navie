@@ -6,7 +6,7 @@ import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
-import '../../app/supabase_bootstrap.dart';
+import '../../app/neon_bootstrap.dart';
 import '../db/database.dart';
 import '../storage/asset_store.dart';
 import 'background_keep_alive.dart';
@@ -368,7 +368,7 @@ class FileSync {
     final provider = _idToken;
     final token = provider != null
         ? await provider()
-        : await supabaseAccessToken();
+        : await neonAccessToken();
     if (token == null || token.isEmpty) throw StateError('Not signed in.');
     return {'Authorization': 'Bearer $token'};
   }

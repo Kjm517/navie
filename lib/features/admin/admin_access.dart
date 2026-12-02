@@ -4,10 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
-import '../../app/supabase_bootstrap.dart';
+import '../../app/neon_bootstrap.dart';
 import '../../core/sync/sync_providers.dart';
 import 'admin_auth_providers.dart';
-import 'admin_supabase.dart';
+import 'admin_neon.dart';
 
 class AdminAccessState {
   const AdminAccessState({
@@ -31,7 +31,7 @@ class AdminAccessState {
 /// Queried over the Worker first (`/admin/me`), then PostgREST.
 final adminAccessStateProvider = FutureProvider<AdminAccessState>((ref) async {
   final user = ref.watch(adminAuthStateProvider).asData?.value;
-  if (user == null || !adminSupabaseReady) {
+  if (user == null || !adminNeonReady) {
     return const AdminAccessState(isAdmin: false);
   }
 
@@ -71,9 +71,13 @@ final adminAccessStateProvider = FutureProvider<AdminAccessState>((ref) async {
     }
   }
 
-  final rest = '${kSupabaseUrl.replaceAll(RegExp(r'/+$'), '')}/rest/v1';
+  // Fallback when /admin/me is unreachable: ask Postgres directly through the
+  // Data API. `is_staff()` / `is_admin()` are security definer functions
+  // granted to `authenticated`, so the caller's own token is enough.
+  final rest = kNeonDataApiUrl;
   final headers = {
-    'apikey': kSupabaseAnonKey,
+    // No apikey header: unlike Supabase, the Data API authenticates on the
+    // Bearer token alone.
     'Authorization': 'Bearer $token',
     'Content-Type': 'application/json',
   };

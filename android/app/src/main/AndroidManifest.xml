@@ -34,14 +34,30 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
-            <!-- Supabase Google OAuth return (io.supabase.notably://login-callback/). -->
-            <intent-filter>
+        </activity>
+        <!--
+            Google OAuth return (notably://auth/callback).
+
+            The Supabase build routed this into MainActivity via its own
+            intent-filter, because supabase_flutter listened for the deep link
+            app-wide. flutter_web_auth_2 instead holds a Custom Tab open and
+            hands the callback URL straight back to the awaiting Dart call, so
+            the filter belongs on its CallbackActivity and there is no app-wide
+            link listener to reason about.
+
+            Keep the scheme in step with kNativeOAuthRedirect in
+            lib/app/neon_bootstrap.dart and with the Worker's
+            AUTH_REDIRECT_ALLOWLIST.
+        -->
+        <activity
+            android:name="com.linusu.flutter_web_auth_2.CallbackActivity"
+            android:exported="true"
+            android:taskAffinity="">
+            <intent-filter android:label="flutter_web_auth_2">
                 <action android:name="android.intent.action.VIEW"/>
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
-                <data
-                    android:scheme="io.supabase.notably"
-                    android:host="login-callback"/>
+                <data android:scheme="notably"/>
             </intent-filter>
         </activity>
         <service

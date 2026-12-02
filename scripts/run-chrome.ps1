@@ -1,4 +1,4 @@
-# Run Notably in Chrome with .env loaded (Supabase, file endpoint, Google login).
+# Run Notably in Chrome with .env loaded (Neon, file endpoint, Google login).
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root

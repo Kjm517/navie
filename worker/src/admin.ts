@@ -26,16 +26,15 @@ import {
 } from './admin-store';
 import {
   deleteAdmin,
-  deleteAuthUserViaRpc,
+  deleteAuthUserAndData,
   listAdmins,
   upsertAdmin,
 } from './admins-db';
 import {
-  createSupabaseUser,
-  deleteSupabaseUser,
+  createNeonUser,
   searchAuthUsers,
-  updateSupabaseUserMetadata,
-} from './supabase-admin';
+  updateNeonUserProfile,
+} from './neon-auth-admin';
 import {
   deleteVoucherAdmin,
   listVouchersAdmin,
@@ -45,11 +44,16 @@ import {
 
 export interface AdminEnv {
   BUCKET: R2Bucket;
-  SUPABASE_URL: string;
-  SUPABASE_ANON_KEY?: string;
-  SUPABASE_JWT_SECRET?: string;
-  /** Service role — create Auth users from Team. Never ship to the app. */
-  SUPABASE_SERVICE_ROLE_KEY?: string;
+  /** Managed Better Auth base URL — token verification and staff sign-up. */
+  NEON_AUTH_BASE_URL: string;
+  /** Data API root — `public.admins` reads and writes as the caller. */
+  NEON_DATA_API_URL?: string;
+  /** Owner connection string. Secret. Reads `neon_auth`, purges user rows. */
+  NEON_DATABASE_URL?: string;
+  /** Control-plane ids + key — create and delete identities. Secret. */
+  NEON_PROJECT_ID?: string;
+  NEON_BRANCH_ID?: string;
+  NEON_API_KEY?: string;
   ADMIN_UIDS?: string;
 }
 
@@ -144,18 +148,11 @@ export async function handleAdmin(
         );
         if (body.displayName !== undefined) {
           try {
-            await updateSupabaseUserMetadata(
-              {
-                SUPABASE_URL: env.SUPABASE_URL,
-                SUPABASE_SERVICE_ROLE_KEY: env.SUPABASE_SERVICE_ROLE_KEY,
-                SUPABASE_JWT_SECRET: env.SUPABASE_JWT_SECRET,
-                SUPABASE_ANON_KEY: env.SUPABASE_ANON_KEY,
-              },
-              uid,
-              { displayName: body.displayName },
-            );
+            await updateNeonUserProfile(env, uid, {
+              displayName: body.displayName,
+            });
           } catch {
-            // Profile in R2 still saved; Auth metadata is best-effort.
+            // Profile in R2 still saved; the identity record is best-effort.
           }
         }
       }
@@ -193,33 +190,13 @@ export async function handleAdmin(
     }
 
     const result = await deleteUserData(env.BUCKET, uid, actor);
-    let authDeleted = false;
-    let authError: string | undefined;
 
-    const rpc = await deleteAuthUserViaRpc(env, uid, actor.accessToken);
-    if (rpc.deleted) {
-      authDeleted = true;
-    } else if (!rpc.missing && rpc.error) {
-      authError = rpc.error;
-    }
-
-    if (!authDeleted) {
-      const gotrue = await deleteSupabaseUser(
-        {
-          SUPABASE_URL: env.SUPABASE_URL,
-          SUPABASE_SERVICE_ROLE_KEY: env.SUPABASE_SERVICE_ROLE_KEY,
-          SUPABASE_JWT_SECRET: env.SUPABASE_JWT_SECRET,
-          SUPABASE_ANON_KEY: env.SUPABASE_ANON_KEY,
-        },
-        uid,
-      );
-      authDeleted = gotrue.deleted;
-      if (!authDeleted && gotrue.error) authError = gotrue.error;
-      else if (!authDeleted && rpc.missing && !authError) {
-        authError =
-          'Run supabase/admin_delete_user.sql in the SQL Editor so Auth logins can be deleted.';
-      }
-    }
+    // One call now, where Supabase needed two attempts (RPC, then GoTrue) to
+    // cover whichever of the two had been set up. Identity and rows both live
+    // behind credentials this Worker holds, so there is no fallback to pick.
+    const identity = await deleteAuthUserAndData(env, uid);
+    const authDeleted = identity.deleted;
+    const authError = identity.error;
 
     return json({
       ok: true,
@@ -364,11 +341,11 @@ export async function handleAdmin(
 
   if (path === '/admin/team/create' && method === 'POST') {
     const actor = await requireAdmin(request, env);
-    if (!env.SUPABASE_JWT_SECRET?.trim() && !env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+    if (!env.NEON_AUTH_BASE_URL?.trim()) {
       return json(
         {
           error:
-            'Set SUPABASE_SERVICE_ROLE_KEY on the worker to create admin accounts.',
+            'Set NEON_AUTH_BASE_URL on the worker to create admin accounts.',
         },
         503,
       );
@@ -383,19 +360,11 @@ export async function handleAdmin(
       return json({ error: 'email and password are required.' }, 400);
     }
     try {
-      const created = await createSupabaseUser(
-        {
-          SUPABASE_URL: env.SUPABASE_URL,
-          SUPABASE_SERVICE_ROLE_KEY: env.SUPABASE_SERVICE_ROLE_KEY,
-          SUPABASE_JWT_SECRET: env.SUPABASE_JWT_SECRET,
-          SUPABASE_ANON_KEY: env.SUPABASE_ANON_KEY,
-        },
-        {
-          email: body.email,
-          password: body.password,
-          name: body.name,
-        },
-      );
+      const created = await createNeonUser(env, {
+        email: body.email,
+        password: body.password,
+        name: body.name,
+      });
       const row = await upsertAdmin(
         env,
         {
@@ -487,9 +456,6 @@ export async function handleAdmin(
     let removedFromDb = false;
     try {
       removedFromDb = await deleteAdmin(env, uid, actor.accessToken);
-      if (!removedFromDb && env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
-        removedFromDb = await deleteAdmin(env, uid);
-      }
     } catch {
       // Postgres unreachable or misconfigured — try R2 below.
     }
