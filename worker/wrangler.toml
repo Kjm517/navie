@@ -54,10 +54,9 @@ AUTH_REDIRECT_ALLOWLIST = "notably://auth,http://localhost:5000"
 # that can read every account's rows:
 #   wrangler secret put NEON_DATABASE_URL
 #
-# Signs the one-time OAuth codes that /auth/google/finish mints and
-# /auth/exchange redeems. Without it the Google flow is refused outright,
-# deliberately: the alternative is putting a reusable session token in a URL.
-#   wrangler secret put AUTH_CODE_SECRET
+# Pending OAuth codes live in the R2 bucket above, under auth/codes/, and are
+# deleted when redeemed — so there is no signing secret to configure. The
+# callback URL carries only an opaque id.
 #
 # PayMongo (GCash / Maya) — set before enabling wallet checkout:
 #   wrangler secret put PAYMONGO_SECRET_KEY

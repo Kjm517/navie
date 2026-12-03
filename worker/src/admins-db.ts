@@ -181,15 +181,22 @@ export async function deleteAuthUserAndData(
     return { deleted: false, identityDeleted: false, error: identity.error };
   }
 
+  // No error and not deleted means the management API answered 404: the
+  // identity is not there. On a retry after a half-done deletion that is the
+  // expected answer, and treating it as failure left the console reporting
+  // "the login was not deleted" about a login that is demonstrably gone.
+  // Absent is the state we were asking for.
+  const identityGone = true;
+
   try {
     await purgeUserData(env.NEON_DATABASE_URL, targetUid);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     return {
       deleted: false,
-      identityDeleted: identity.deleted,
+      identityDeleted: identityGone,
       error: `Identity removed, but clearing their rows failed: ${message}`,
     };
   }
-  return { deleted: identity.deleted, identityDeleted: identity.deleted };
+  return { deleted: identityGone, identityDeleted: identityGone };
 }

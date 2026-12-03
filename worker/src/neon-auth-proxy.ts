@@ -51,14 +51,13 @@ export interface AuthProxyEnv {
    */
   AUTH_REDIRECT_ALLOWLIST?: string;
   /**
-   * Signing key for the one-time OAuth codes minted by
-   * `/auth/google/finish` and redeemed by `/auth/exchange`.
+   * R2, which holds pending OAuth codes.
    *
-   * Without it the Google flow is refused rather than falling back to
-   * putting a reusable session token in a URL. `wrangler secret put
-   * AUTH_CODE_SECRET`.
+   * The code in a callback URL is an opaque random id and nothing else; the
+   * session it stands for lives here, server-side, and is deleted when the
+   * code is redeemed.
    */
-  AUTH_CODE_SECRET?: string;
+  BUCKET: R2Bucket;
 }
 
 /** The cookie Managed Better Auth sets for a session. */
@@ -296,10 +295,9 @@ async function googleFinish(
   }
 
   const challenge = url.searchParams.get('challenge') ?? '';
-  const secret = (env.AUTH_CODE_SECRET ?? '').trim();
-  if (!challenge || !secret) {
+  if (!challenge) {
     // Fail closed. The alternative is the old behaviour -- a reusable session
-    // token in a URL fragment -- and a misconfigured Worker must not quietly
+    // token in a URL fragment -- and a misconfigured client must not quietly
     // downgrade to it.
     return redirectWithFragment(redirect, { error: 'exchange_unavailable' });
   }
@@ -319,7 +317,7 @@ async function googleFinish(
   // has; the previous version put a reusable session_token here, which
   // anyone who saw the URL could replay against /auth/refresh.
   return redirectWithFragment(redirect, {
-    code: await mintCode(secret, sessionToken, challenge),
+    code: await issueCode(env.BUCKET, sessionToken, challenge),
   });
 }
 
@@ -337,25 +335,21 @@ function redirectWithFragment(
 /**
  * Redeems a one-time code for the session it stands for.
  *
- * The code is `payload.signature`, signed with [AuthProxyEnv.AUTH_CODE_SECRET]
- * and carrying the PKCE challenge. It is redeemable only by a caller holding
- * the verifier, and only for two minutes.
+ * The code is an opaque random id. Everything it stands for -- the session
+ * token and the PKCE challenge -- lives in R2 under that id and is deleted
+ * on redemption, so a code that has been used is worthless and a code that
+ * has been *seen* reveals nothing.
  *
- * Still stateless, so "one-time" is enforced by the short window and by the
- * app discarding its verifier after use, not by a server-side record. That is
- * weaker than a stored nonce and much stronger than the reusable session
- * token this replaced.
+ * The first attempt at this signed a JSON payload with HMAC and put it in
+ * the URL. That was wrong: HMAC proves integrity, not confidentiality, and
+ * anyone who saw the callback could base64-decode the session token straight
+ * out of the code. Signing a credential is not the same as not sending one.
  */
 async function exchange(
   request: Request,
   base: string,
   env: AuthProxyEnv,
 ): Promise<Response> {
-  const secret = (env.AUTH_CODE_SECRET ?? '').trim();
-  if (!secret) {
-    return json({ error: 'AUTH_CODE_SECRET is not configured.' }, 503);
-  }
-
   const body = await readJson(request);
   const code = String(body.code ?? '').trim();
   const verifier = String(body.verifier ?? '').trim();
@@ -363,7 +357,7 @@ async function exchange(
     return json({ error: 'code and verifier are required.' }, 400);
   }
 
-  const claims = await verifyCode(secret, code);
+  const claims = await consumeCode(env.BUCKET, code);
   if (!claims) return json({ error: 'That sign-in code is not valid.' }, 400);
   if (claims.exp * 1000 < Date.now()) {
     return json({ error: 'That sign-in code has expired.' }, 400);
@@ -378,9 +372,9 @@ async function exchange(
 }
 
 interface CodeClaims {
-  /** Session token. */
+  /** Session token. Never leaves the Worker and R2. */
   st: string;
-  /** PKCE challenge. */
+  /** PKCE challenge: base64url(SHA-256(verifier)). */
   ch: string;
   /** Unix seconds. */
   exp: number;
@@ -389,38 +383,49 @@ interface CodeClaims {
 /** Two minutes: long enough for a redirect, short enough to matter. */
 const CODE_TTL_SECONDS = 120;
 
-export async function mintCode(
-  secret: string,
+const CODE_PREFIX = 'auth/codes/';
+
+/** Stores a pending code and returns the opaque id that stands for it. */
+export async function issueCode(
+  bucket: R2Bucket,
   sessionToken: string,
   challenge: string,
 ): Promise<string> {
+  const id = randomId();
   const claims: CodeClaims = {
     st: sessionToken,
     ch: challenge,
     exp: Math.floor(Date.now() / 1000) + CODE_TTL_SECONDS,
   };
-  const payload = bytesToBase64Url(
-    new TextEncoder().encode(JSON.stringify(claims)),
-  );
-  return `${payload}.${await signHmac(secret, payload)}`;
+  await bucket.put(CODE_PREFIX + id, JSON.stringify(claims));
+  return id;
 }
 
-export async function verifyCode(
-  secret: string,
-  code: string,
+/**
+ * Reads a code and deletes it, whether or not the caller goes on to prove
+ * the verifier.
+ *
+ * Deleted first, so a failed redemption burns the code rather than leaving
+ * it for another attempt. R2 has no compare-and-delete, so two redemptions
+ * racing inside the same millisecond could both read it; both would still
+ * need the verifier, and the window is far smaller than the one left by a
+ * code that was never consumed at all.
+ */
+export async function consumeCode(
+  bucket: R2Bucket,
+  id: string,
 ): Promise<CodeClaims | null> {
-  const dot = code.lastIndexOf('.');
-  if (dot <= 0) return null;
-  const payload = code.slice(0, dot);
-  const signature = code.slice(dot + 1);
+  // Keys are generated here, but the id arrives from a URL: refuse anything
+  // that could escape the prefix.
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return null;
 
-  const expected = await signHmac(secret, payload);
-  if (!timingSafeEqual(expected, signature)) return null;
+  const key = CODE_PREFIX + id;
+  const object = await bucket.get(key);
+  if (!object) return null;
+  await bucket.delete(key);
 
   try {
-    const claims = JSON.parse(
-      new TextDecoder().decode(base64UrlToBytes(payload)),
-    ) as CodeClaims;
+    const claims = JSON.parse(await object.text()) as CodeClaims;
     if (!claims.st || !claims.ch || typeof claims.exp !== 'number') {
       return null;
     }
@@ -430,20 +435,10 @@ export async function verifyCode(
   }
 }
 
-async function signHmac(secret: string, data: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  const sig = await crypto.subtle.sign(
-    'HMAC',
-    key,
-    new TextEncoder().encode(data),
-  );
-  return bytesToBase64Url(new Uint8Array(sig));
+function randomId(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return bytesToBase64Url(bytes);
 }
 
 export async function sha256Base64Url(value: string): Promise<string> {
@@ -454,26 +449,10 @@ export async function sha256Base64Url(value: string): Promise<string> {
   return bytesToBase64Url(new Uint8Array(digest));
 }
 
-/** Length-independent comparison, so a signature cannot be guessed byte by byte. */
-function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
 function bytesToBase64Url(bytes: Uint8Array): string {
   let bin = '';
   for (const b of bytes) bin += String.fromCharCode(b);
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function base64UrlToBytes(value: string): Uint8Array {
-  const b64 = value.replace(/-/g, '+').replace(/_/g, '/');
-  const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
 }
 
 /**
@@ -493,7 +472,11 @@ function base64UrlToBytes(value: string): Uint8Array {
  * workable without weakening the host check. An empty allowlist denies
  * everything.
  */
-export function isAllowedRedirect(redirect: string, env: AuthProxyEnv): boolean {
+export function isAllowedRedirect(
+  redirect: string,
+  // Only the list, so this stays callable (and testable) without a bucket.
+  env: Pick<AuthProxyEnv, 'AUTH_REDIRECT_ALLOWLIST'>,
+): boolean {
   let target: URL;
   try {
     target = new URL(redirect);
@@ -570,28 +553,33 @@ async function resolveJwt(
   // 1. The documented-ish response header.
   const headerJwt = res.headers.get('Set-Auth-Jwt');
 
-  const body = (await res.json().catch(() => null)) as
-    | {
-        session?: { access_token?: string; token?: string; expiresAt?: string };
-        user?: {
-          id?: string;
-          email?: string;
-          name?: string;
-          image?: string;
-          createdAt?: string;
-        };
-        access_token?: string;
-        token?: string;
-      }
-    | null;
-  if (!body) {
-    // Returning null here would mean "session invalid", which the refresh
-    // route turns into 401 and the client turns into a sign-out. A 200 whose
-    // body will not parse is Neon having a bad moment, not the user's session
-    // ending, so it is raised and surfaces as 502 -- which the client keeps
-    // the session through.
+  // Read as text and parse here, because `null` and "unparseable" have to be
+  // told apart and `.json().catch(() => null)` collapses them. Better Auth
+  // answers 200 with a literal `null` when there is no session, which must
+  // stay a 401 (the client signs out); a body that will not parse is Neon
+  // having a bad moment, which must be a 502 (the client keeps the session).
+  const text = await res.text();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
     throw new Error('get-session returned 200 with an unparseable body.');
   }
+  if (parsed === null) return null;
+
+  const body = parsed as {
+    session?: { access_token?: string; token?: string; expiresAt?: string };
+    user?: {
+      id?: string;
+      email?: string;
+      name?: string;
+      image?: string;
+      createdAt?: string;
+    };
+    access_token?: string;
+    token?: string;
+  } | null;
+  if (!body || typeof body !== 'object') return null;
 
   // 2-4. The shapes the SDK is documented to expose.
   //

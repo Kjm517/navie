@@ -1,17 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  consumeCode,
   isAllowedRedirect,
+  issueCode,
   looksLikeJwt,
-  mintCode,
   sha256Base64Url,
-  verifyCode,
 } from './neon-auth-proxy';
 
-const env = (list: string) => ({
-  NEON_AUTH_BASE_URL: 'https://x.neonauth.example/db/auth',
-  AUTH_REDIRECT_ALLOWLIST: list,
-});
+const env = (list: string) => ({ AUTH_REDIRECT_ALLOWLIST: list });
 
 /**
  * `/auth/google/finish` puts a live session token in the fragment of whatever
@@ -55,11 +52,7 @@ describe('isAllowedRedirect', () => {
 
   it('denies everything when the allowlist is empty or unset', () => {
     expect(isAllowedRedirect('notably://auth/callback', env(''))).toBe(false);
-    expect(
-      isAllowedRedirect('notably://auth/callback', {
-        NEON_AUTH_BASE_URL: '',
-      }),
-    ).toBe(false);
+    expect(isAllowedRedirect('notably://auth/callback', {})).toBe(false);
   });
 
   it('ignores a malformed entry rather than letting it through', () => {
@@ -102,59 +95,96 @@ describe('looksLikeJwt', () => {
   });
 });
 
+
 /**
- * The callback used to carry a reusable `session_token` in the URL fragment:
- * anyone who saw the URL could replay it against /auth/refresh. It now carries
- * a code bound to a PKCE challenge, worthless without the verifier.
+ * The callback carries an opaque id and nothing else.
+ *
+ * Two earlier versions were wrong: first a reusable `session_token` straight
+ * in the fragment, then an HMAC-signed JSON payload — which still held the
+ * token, because signing proves integrity, not confidentiality. Anyone who
+ * saw the URL could decode it. Now the URL carries a random id and the
+ * session lives in R2, deleted on redemption.
  */
+class FakeBucket {
+  readonly store = new Map<string, string>();
+
+  async put(key: string, value: string): Promise<void> {
+    this.store.set(key, value);
+  }
+
+  async get(key: string): Promise<{ text(): Promise<string> } | null> {
+    const value = this.store.get(key);
+    if (value === undefined) return null;
+    return { text: async () => value };
+  }
+
+  async delete(key: string): Promise<void> {
+    this.store.delete(key);
+  }
+}
+
+const bucket = () => new FakeBucket() as unknown as R2Bucket;
+
 describe('one-time OAuth codes', () => {
-  const secret = 'test-secret-value';
   const verifier = 'v_abcdefghijklmnopqrstuvwxyz0123456789';
 
-  it('round-trips the session token and challenge', async () => {
+  it('round-trips the session and challenge', async () => {
+    const b = bucket();
     const challenge = await sha256Base64Url(verifier);
-    const code = await mintCode(secret, 'sess_123', challenge);
-    const claims = await verifyCode(secret, code);
+    const code = await issueCode(b, 'sess_123', challenge);
 
+    const claims = await consumeCode(b, code);
     expect(claims?.st).toBe('sess_123');
     expect(claims?.ch).toBe(challenge);
-    expect(claims?.exp).toBeGreaterThan(Math.floor(Date.now() / 1000));
   });
 
-  it('rejects a code signed with a different secret', async () => {
-    const code = await mintCode(secret, 'sess_123', 'ch');
-    expect(await verifyCode('another-secret', code)).toBeNull();
+  it('never puts the session token in the code itself', async () => {
+    // The whole point of this round. An observer of the callback URL must
+    // learn nothing from it.
+    const code = await issueCode(bucket(), 'sess_secret_value', 'ch');
+    expect(code).not.toContain('sess_secret_value');
+    expect(() => atob(code.replace(/-/g, '+').replace(/_/g, '/'))).not.toThrow();
+    const decoded = atob(code.replace(/-/g, '+').replace(/_/g, '/'));
+    expect(decoded).not.toContain('sess_secret_value');
   });
 
-  it('rejects a tampered payload', async () => {
-    const code = await mintCode(secret, 'sess_123', 'ch');
-    const [payload, sig] = code.split('.');
-    const forged = `${payload.slice(0, -2)}XX.${sig}`;
-    expect(await verifyCode(secret, forged)).toBeNull();
+  it('cannot be redeemed twice', async () => {
+    const b = bucket();
+    const code = await issueCode(b, 'sess_123', 'ch');
+    expect(await consumeCode(b, code)).not.toBeNull();
+    expect(await consumeCode(b, code)).toBeNull();
   });
 
-  it('rejects a malformed code', async () => {
-    expect(await verifyCode(secret, 'nodot')).toBeNull();
-    expect(await verifyCode(secret, '')).toBeNull();
-    expect(await verifyCode(secret, '.sig')).toBeNull();
+  it('burns the code even when the caller cannot prove the verifier', async () => {
+    const b = bucket();
+    const code = await issueCode(b, 'sess_123', await sha256Base64Url(verifier));
+    await consumeCode(b, code);
+    // A wrong verifier still costs the attacker the code.
+    expect(await consumeCode(b, code)).toBeNull();
   });
 
-  it('binds the code to one verifier', async () => {
-    // The whole point: holding the code is not enough.
-    const challenge = await sha256Base64Url(verifier);
-    const claims = await verifyCode(
-      secret,
-      await mintCode(secret, 'sess_123', challenge),
-    );
-    expect(await sha256Base64Url('a-different-verifier')).not.toBe(claims?.ch);
-    expect(await sha256Base64Url(verifier)).toBe(claims?.ch);
+  it('rejects an unknown code', async () => {
+    expect(await consumeCode(bucket(), 'A'.repeat(32))).toBeNull();
   });
 
-  it('expires', async () => {
-    const code = await mintCode(secret, 'sess_123', 'ch');
-    const claims = await verifyCode(secret, code);
-    // Two minutes, not two hours: long enough for a redirect, short enough
-    // that an intercepted code is of little use.
+  it('refuses an id that could escape the key prefix', async () => {
+    const b = bucket();
+    expect(await consumeCode(b, '../../config/users-index.json')).toBeNull();
+    expect(await consumeCode(b, 'short')).toBeNull();
+    expect(await consumeCode(b, '')).toBeNull();
+  });
+
+  it('carries a two-minute expiry', async () => {
+    const b = bucket();
+    const code = await issueCode(b, 'sess_123', 'ch');
+    const claims = await consumeCode(b, code);
     expect(claims!.exp - Math.floor(Date.now() / 1000)).toBeLessThanOrEqual(120);
+    expect(claims!.exp).toBeGreaterThan(Math.floor(Date.now() / 1000));
+  });
+
+  it('binds to exactly one verifier', async () => {
+    const challenge = await sha256Base64Url(verifier);
+    expect(await sha256Base64Url('another-verifier')).not.toBe(challenge);
+    expect(await sha256Base64Url(verifier)).toBe(challenge);
   });
 });

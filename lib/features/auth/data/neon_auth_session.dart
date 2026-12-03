@@ -347,6 +347,11 @@ class NeonAuthSession {
       // for one account with another's credentials.
       if (generation != _generation) return null;
       await _apply(session, startedAt: generation);
+      // Checked again: _apply awaits _save(), and another account can sign in
+      // during that await. _accessToken would then hold the *new* account's
+      // token, and returning it here would hand it to a caller that asked on
+      // behalf of the old one.
+      if (generation != _generation) return null;
       return _accessToken;
     } on AuthFailure catch (e) {
       if (generation != _generation) return null;

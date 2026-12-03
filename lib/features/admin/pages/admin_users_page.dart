@@ -147,7 +147,11 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
     setState(() => _deleting.add(user.uid));
     try {
       final result = await api.deleteUser(user.uid);
-      _invalidateUserLists();
+      // Only on a clean deletion. The Worker removes the R2 user-index entry
+      // before it touches the identity, so refetching after a half-done
+      // delete drops the row from the list entirely — and the operator told
+      // to "delete again to finish" has nothing left to click.
+      if (result.authDeleted) _invalidateUserLists();
       if (mounted) {
         // Three outcomes, not two. The middle one — login gone, rows left
         // behind — used to read as "Login was not deleted", which sent the
@@ -157,9 +161,14 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
           message = 'Deleted $label.';
         } else if (result.identityDeleted) {
           message = 'Partly deleted $label: the login is gone, but their '
-              'data could not be cleared. Try the delete again.';
+              'data could not be cleared. Delete again to finish.';
         } else {
           message = 'Deleted $label\u2019s files. The login was not deleted.';
+        }
+
+        // An incomplete deletion has to stay on screen, and stay clickable.
+        if (!result.authDeleted) {
+          setState(() => _deleting.remove(user.uid));
         }
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(message)),
