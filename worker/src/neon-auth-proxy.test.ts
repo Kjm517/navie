@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   consumeCode,
   isAllowedRedirect,
   issueCode,
   looksLikeJwt,
+  resolveJwt,
   sha256Base64Url,
 } from './neon-auth-proxy';
 
@@ -186,5 +187,43 @@ describe('one-time OAuth codes', () => {
     const challenge = await sha256Base64Url(verifier);
     expect(await sha256Base64Url('another-verifier')).not.toBe(challenge);
     expect(await sha256Base64Url(verifier)).toBe(challenge);
+  });
+});
+
+/**
+ * `null` from get-session is "no session" and becomes a 401 that signs the
+ * user out; anything else that is not a session object is Neon misbehaving
+ * and must surface as an upstream error the client keeps the session through.
+ * Two review rounds in a row found this boundary drawn in the wrong place.
+ */
+describe('resolveJwt body handling', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const answer = (body: string) =>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(body, { status: 200 })),
+    );
+
+  it('treats literal null as no session', async () => {
+    answer('null');
+    await expect(resolveJwt('https://auth.test', 'tok')).resolves.toBeNull();
+  });
+
+  it.each(['false', '0', '"maintenance"', '[]'])(
+    'treats %s as an upstream error, not a sign-out',
+    async (body) => {
+      answer(body);
+      await expect(resolveJwt('https://auth.test', 'tok')).rejects.toThrow(
+        /non-object/,
+      );
+    },
+  );
+
+  it('treats an unparseable body as an upstream error', async () => {
+    answer('<html>bad gateway</html>');
+    await expect(resolveJwt('https://auth.test', 'tok')).rejects.toThrow(
+      /unparseable/,
+    );
   });
 });

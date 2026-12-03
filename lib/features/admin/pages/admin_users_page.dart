@@ -46,6 +46,16 @@ String _formatDay(DateTime dt) {
   return '$y-$m-$d';
 }
 
+/// Accounts whose deletion stopped halfway, kept until a retry finishes it.
+///
+/// The Worker removes the R2 user-index entry and then the identity before it
+/// purges Postgres, so after a partial deletion the account is in no list the
+/// console can fetch. This is the only place the retry target survives a
+/// refresh, a new search, or leaving the Users page -- not page state, which
+/// went with the page.
+final _unfinishedDeletionsProvider =
+    StateProvider<Map<String, AdminUserRow>>((ref) => const {});
+
 class AdminUsersPage extends ConsumerStatefulWidget {
   const AdminUsersPage({super.key});
 
@@ -110,13 +120,41 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
   }
 
   Future<void> _openEditor(AdminUserRow user) async {
-    final changed = await showModalBottomSheet<bool>(
+    final outcome = await showModalBottomSheet<_EditorOutcome>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
       builder: (ctx) => _UserEditorSheet(user: user),
     );
-    if (changed == true) _invalidateUserLists();
+    if (!mounted) return;
+    switch (outcome) {
+      case _EditorOutcome.saved:
+        _invalidateUserLists();
+      case _EditorOutcome.deleteRequested:
+        // The sheet used to delete on its own, ignore the result, and report
+        // "changed" -- so a partial deletion refreshed the list and lost the
+        // account. One path now handles all three outcomes.
+        await _deleteUser(user);
+      case null:
+        break;
+    }
+  }
+
+  /// Takes the notifier rather than reading `ref`: a deletion can finish after
+  /// the operator has left the page, and `ref` throws once this State is
+  /// disposed -- which is exactly when the record matters most.
+  static void _setUnfinished(
+    StateController<Map<String, AdminUserRow>> notifier,
+    AdminUserRow user, {
+    required bool unfinished,
+  }) {
+    final next = {...notifier.state};
+    if (unfinished) {
+      next[user.uid] = user;
+    } else {
+      next.remove(user.uid);
+    }
+    notifier.state = next;
   }
 
   Future<void> _deleteUser(AdminUserRow user) async {
@@ -144,6 +182,7 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
     );
     if (ok != true || !mounted) return;
 
+    final unfinishedDeletions = ref.read(_unfinishedDeletionsProvider.notifier);
     setState(() => _deleting.add(user.uid));
     try {
       final result = await api.deleteUser(user.uid);
@@ -151,7 +190,15 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
       // before it touches the identity, so refetching after a half-done
       // delete drops the row from the list entirely — and the operator told
       // to "delete again to finish" has nothing left to click.
-      if (result.authDeleted) _invalidateUserLists();
+      if (result.authDeleted && mounted) _invalidateUserLists();
+      // Only a partial deletion is worth remembering: the login is gone, so
+      // no list will bring the account back. "Files deleted, login kept"
+      // still has a login, and searches still find it.
+      _setUnfinished(
+        unfinishedDeletions,
+        user,
+        unfinished: !result.authDeleted && result.identityDeleted,
+      );
       if (mounted) {
         // Three outcomes, not two. The middle one — login gone, rows left
         // behind — used to read as "Login was not deleted", which sent the
@@ -187,6 +234,7 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
     final t = context.tokens;
     final usersAsync = ref.watch(adminUsersProvider(_query));
     final canWrite = ref.watch(adminCanWriteProvider);
+    final unfinished = ref.watch(_unfinishedDeletionsProvider);
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(24),
@@ -245,7 +293,19 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
               onRetry: () => ref.invalidate(adminUsersProvider(_query)),
             ),
             data: (users) {
+              final fetched = {for (final u in users) u.uid};
+              final needle = _query.toLowerCase();
               final visible = [
+                // Unfinished deletions first, and whatever the fetched list
+                // says: they are in no list the Worker can return any more.
+                for (final u in unfinished.values)
+                  if (!fetched.contains(u.uid) &&
+                      !_deleting.contains(u.uid) &&
+                      (needle.isEmpty ||
+                          u.uid.toLowerCase().contains(needle) ||
+                          (u.email ?? '').toLowerCase().contains(needle) ||
+                          (u.displayName ?? '').toLowerCase().contains(needle)))
+                    u,
                 for (final u in users)
                   if (!_deleting.contains(u.uid)) u,
               ];
@@ -283,6 +343,11 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
                             shortUid(u.uid),
                             style: AppTokens.mono(size: 10, color: t.textFaint),
                           ),
+                          if (unfinished.containsKey(u.uid))
+                            Text(
+                              'Deletion unfinished \u2014 delete again',
+                              style: TextStyle(fontSize: 11, color: t.pdfBadge),
+                            ),
                         ],
                       ),
                       Text(
@@ -389,6 +454,9 @@ class _UserTypeMenu extends StatelessWidget {
   }
 }
 
+/// What the editor sheet asks of the page when it closes.
+enum _EditorOutcome { saved, deleteRequested }
+
 class _UserEditorSheet extends ConsumerStatefulWidget {
   const _UserEditorSheet({required this.user});
 
@@ -404,7 +472,6 @@ class _UserEditorSheetState extends ConsumerState<_UserEditorSheet> {
   late _UserType _type;
   DateTime? _expiresAt;
   var _saving = false;
-  var _deleting = false;
 
   @override
   void initState() {
@@ -473,7 +540,7 @@ class _UserEditorSheetState extends ConsumerState<_UserEditorSheet> {
         plan: _planApiValue(_type),
         expiresAt: expiryIso,
       );
-      if (mounted) Navigator.pop(context, true);
+      if (mounted) Navigator.pop(context, _EditorOutcome.saved);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
@@ -483,49 +550,11 @@ class _UserEditorSheetState extends ConsumerState<_UserEditorSheet> {
     }
   }
 
-  Future<void> _delete() async {
-    final api = ref.read(adminApiServiceProvider);
-    if (api == null) return;
-    final label = widget.user.email ?? shortUid(widget.user.uid);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Delete $label?'),
-        content: const Text(
-          'Removes their files from R2 and drops them from this list. '
-          'If NEON_API_KEY is set on the worker, their Auth login is '
-          'deleted too. This cannot be undone.',
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: FilledButton.styleFrom(backgroundColor: Theme.of(ctx).colorScheme.error),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
-
-    setState(() => _deleting = true);
-    try {
-      await api.deleteUser(widget.user.uid);
-      if (mounted) Navigator.pop(context, true);
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
-      }
-    } finally {
-      if (mounted) setState(() => _deleting = false);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final t = context.tokens;
     final bottom = MediaQuery.viewInsetsOf(context).bottom;
-    final busy = _saving || _deleting;
+    final busy = _saving;
 
     return Padding(
       padding: EdgeInsets.fromLTRB(20, 0, 20, 20 + bottom),
@@ -632,15 +661,13 @@ class _UserEditorSheetState extends ConsumerState<_UserEditorSheet> {
             ),
             const SizedBox(height: 8),
             TextButton(
-              onPressed: busy ? null : _delete,
+              // The page confirms and deletes, so a partial result is
+              // handled in one place instead of being dropped here.
+              onPressed: busy
+                  ? null
+                  : () => Navigator.pop(context, _EditorOutcome.deleteRequested),
               style: TextButton.styleFrom(foregroundColor: t.pdfBadge),
-              child: _deleting
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Text('Delete user'),
+              child: const Text('Delete user'),
             ),
           ],
         ),

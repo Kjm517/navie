@@ -346,12 +346,17 @@ class NeonAuthSession {
       // operation, so handing back the new account's token would run a query
       // for one account with another's credentials.
       if (generation != _generation) return null;
-      await _apply(session, startedAt: generation);
-      // Checked again: _apply awaits _save(), and another account can sign in
-      // during that await. _accessToken would then hold the *new* account's
-      // token, and returning it here would hand it to a caller that asked on
-      // behalf of the old one.
-      if (generation != _generation) return null;
+      final installed = await _install(session, startedAt: generation);
+      // Checked again: _install awaits _save(), and another account can sign
+      // in during that await. _accessToken would then hold the *new*
+      // account's token, and returning it here would hand it to a caller that
+      // asked on behalf of the old one.
+      //
+      // Against the generation this refresh installed, not the one it started
+      // with: a refresh that brings back a changed display name or photo bumps
+      // the generation itself, and comparing with the starting value threw
+      // away credentials that were valid and already installed.
+      if (installed.generation != _generation) return null;
       return _accessToken;
     } on AuthFailure catch (e) {
       if (generation != _generation) return null;
@@ -467,6 +472,15 @@ class NeonAuthSession {
   Future<AppUser> _apply(
     Map<String, dynamic> session, {
     int? startedAt,
+  }) async =>
+      (await _install(session, startedAt: startedAt)).user;
+
+  /// [_apply], also reporting the generation as it stood right after this
+  /// call committed -- before the `_save()` await, during which another
+  /// session can replace this one.
+  Future<({AppUser user, int generation})> _install(
+    Map<String, dynamic> session, {
+    int? startedAt,
   }) async {
     if (startedAt != null && startedAt != _generation) {
       throw const AuthFailure('That sign-in was superseded.');
@@ -497,6 +511,7 @@ class NeonAuthSession {
     // A new account is now installed, so anything still in flight for the old
     // one is stale from here on.
     if (!_sameAccount(previous, user)) _generation++;
+    final installed = _generation;
 
     if (_persist) await _save();
     // Only announce an *account* change. Every refresh builds a fresh AppUser
@@ -504,7 +519,7 @@ class NeonAuthSession {
     // engine, built a new one and fired another heartbeat -- once an hour per
     // device, for nothing. Credentials are already updated above.
     if (!_sameAccount(previous, user)) _users.add(user);
-    return user;
+    return (user: user, generation: installed);
   }
 
   Future<void> _save() async {

@@ -534,7 +534,7 @@ export function isAllowedRedirect(
  * Returns null when the session is simply not valid any more — the caller
  * turns that into a 401, not a 500.
  */
-async function resolveJwt(
+export async function resolveJwt(
   base: string,
   sessionToken: string,
 ): Promise<{ access_token: string; expires_at: number; user: SessionPayload['user'] } | null> {
@@ -579,7 +579,12 @@ async function resolveJwt(
     access_token?: string;
     token?: string;
   } | null;
-  if (!body || typeof body !== 'object') return null;
+  // Only a literal `null` (handled above) means "no session". `false`, `0`,
+  // a string, an array: none of those is a shape Better Auth sends, so they
+  // are an upstream fault and must not become a 401 that signs the user out.
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw new Error('get-session returned 200 with a non-object body.');
+  }
 
   // 2-4. The shapes the SDK is documented to expose.
   //
