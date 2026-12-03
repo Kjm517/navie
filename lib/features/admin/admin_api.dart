@@ -61,6 +61,7 @@ class AdminUserRow {
     this.lastSeenAt,
     this.plan,
     this.premiumExpiresAt,
+    this.pendingPurge = false,
   });
 
   final String uid;
@@ -73,6 +74,10 @@ class AdminUserRow {
   final String? plan;
   final String? premiumExpiresAt;
 
+  /// Deletion began and the account's rows are not confirmed gone. Comes
+  /// from a durable marker on the Worker, so it outlives this console.
+  final bool pendingPurge;
+
   factory AdminUserRow.fromJson(Map<String, dynamic> json) {
     return AdminUserRow(
       uid: json['uid'] as String,
@@ -84,6 +89,7 @@ class AdminUserRow {
       isPremium: json['isPremium'] as bool? ?? false,
       plan: json['plan'] as String?,
       premiumExpiresAt: json['premiumExpiresAt'] as String?,
+      pendingPurge: json['pendingPurge'] as bool? ?? false,
     );
   }
 }

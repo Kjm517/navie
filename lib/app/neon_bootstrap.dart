@@ -30,18 +30,25 @@ import 'env_config.dart';
 const String _kDefaultWorkerEndpoint =
     'https://notably-files.notably.workers.dev';
 
-String get kWorkerEndpoint {
+String get kWorkerEndpoint => _workerEndpoint().url;
+
+/// Whether [kWorkerEndpoint] came from configuration rather than the default.
+bool get kWorkerEndpointConfigured => _workerEndpoint().configured;
+
+({String url, bool configured}) _workerEndpoint() {
   String? fromEnv;
   try {
     fromEnv = dotenv.env['NOTABLY_FILE_ENDPOINT'];
   } catch (_) {
     // .env not loaded (tests): fall through to the compile-time value.
   }
-  if (fromEnv != null) return _trimEndpoint(fromEnv);
+  if (fromEnv != null) return (url: _trimEndpoint(fromEnv), configured: true);
 
   const fromDefine = String.fromEnvironment('NOTABLY_FILE_ENDPOINT');
-  if (fromDefine.isNotEmpty) return _trimEndpoint(fromDefine);
-  return _kDefaultWorkerEndpoint;
+  if (fromDefine.isNotEmpty) {
+    return (url: _trimEndpoint(fromDefine), configured: true);
+  }
+  return (url: _kDefaultWorkerEndpoint, configured: false);
 }
 
 /// Requests are built as `$endpoint/file?...`, so a trailing slash would send
@@ -88,7 +95,15 @@ String? _error;
 /// first frame and says exactly which value is missing.
 Future<void> initNeon() async {
   final missing = <String>[
-    if (kWorkerEndpoint.isEmpty) 'NOTABLY_FILE_ENDPOINT',
+    // Configured, not merely non-empty. Sign-in and sign-up POST passwords to
+    // this Worker, and falling back to the checked-in default sent a
+    // misconfigured build's passwords to a Worker on someone else's account.
+    // It would refuse them -- after receiving them. Under Supabase the SDK
+    // talked to the configured project, so this is new exposure the
+    // migration created, and a build that has not named its Worker stays
+    // local-only rather than guessing.
+    if (kWorkerEndpoint.isEmpty || !kWorkerEndpointConfigured)
+      'NOTABLY_FILE_ENDPOINT',
     if (kNeonDataApiUrl.isEmpty) 'NEON_DATA_API_URL',
     if (kNeonAuthBaseUrl.isEmpty) 'NEON_AUTH_BASE_URL',
   ];

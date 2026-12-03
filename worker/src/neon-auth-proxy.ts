@@ -385,7 +385,20 @@ const CODE_TTL_SECONDS = 120;
 
 const CODE_PREFIX = 'auth/codes/';
 
-/** Stores a pending code and returns the opaque id that stands for it. */
+/**
+ * Stores a pending code and returns the opaque id that stands for it.
+ *
+ * The id is the only secret, and the bucket never sees it. The object is
+ * *named* by one HKDF output of the id and *encrypted* (AES-GCM) under
+ * another, so someone with read access to the whole bucket finds a hashed
+ * name and ciphertext -- not a session token they could replay. Only the
+ * holder of the id, which travels in a URL fragment to the device that asked
+ * for it, can find the record or read it.
+ *
+ * Abandoned codes (a flow started and never finished) are not deleted here;
+ * an R2 lifecycle rule on `auth/codes/` expires them. See wrangler.toml. Being
+ * ciphertext, a leftover record is still worthless without its id.
+ */
 export async function issueCode(
   bucket: R2Bucket,
   sessionToken: string,
@@ -397,7 +410,20 @@ export async function issueCode(
     ch: challenge,
     exp: Math.floor(Date.now() / 1000) + CODE_TTL_SECONDS,
   };
-  await bucket.put(CODE_PREFIX + id, JSON.stringify(claims));
+  const { objectKey, cipherKey } = await codeKeys(id);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const sealed = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      cipherKey,
+      new TextEncoder().encode(JSON.stringify(claims)),
+    ),
+  );
+  const blob = new Uint8Array(iv.length + sealed.length);
+  blob.set(iv);
+  blob.set(sealed, iv.length);
+  await bucket.put(objectKey, bytesToBase64Url(blob));
   return id;
 }
 
@@ -415,17 +441,23 @@ export async function consumeCode(
   bucket: R2Bucket,
   id: string,
 ): Promise<CodeClaims | null> {
-  // Keys are generated here, but the id arrives from a URL: refuse anything
-  // that could escape the prefix.
+  // The id arrives from a URL. It no longer forms the key directly, but a
+  // shape check is still the cheapest way to turn garbage away.
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return null;
 
-  const key = CODE_PREFIX + id;
-  const object = await bucket.get(key);
+  const { objectKey, cipherKey } = await codeKeys(id);
+  const object = await bucket.get(objectKey);
   if (!object) return null;
-  await bucket.delete(key);
+  await bucket.delete(objectKey);
 
   try {
-    const claims = JSON.parse(await object.text()) as CodeClaims;
+    const blob = base64UrlToBytes(await object.text());
+    const plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: blob.slice(0, 12) },
+      cipherKey,
+      blob.slice(12),
+    );
+    const claims = JSON.parse(new TextDecoder().decode(plain)) as CodeClaims;
     if (!claims.st || !claims.ch || typeof claims.exp !== 'number') {
       return null;
     }
@@ -433,6 +465,55 @@ export async function consumeCode(
   } catch {
     return null;
   }
+}
+
+/** Object name and cipher key for a code, both derived from the id alone. */
+async function codeKeys(
+  id: string,
+): Promise<{ objectKey: string; cipherKey: CryptoKey }> {
+  const encoder = new TextEncoder();
+  const material = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(id),
+    { name: 'HKDF' },
+    false,
+    ['deriveBits', 'deriveKey'],
+  );
+  const salt = new Uint8Array(0);
+  const name = await crypto.subtle.deriveBits(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt,
+      info: encoder.encode('notably/auth-code/name'),
+    },
+    material,
+    256,
+  );
+  const cipherKey = await crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt,
+      info: encoder.encode('notably/auth-code/key'),
+    },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+  return {
+    objectKey: CODE_PREFIX + bytesToBase64Url(new Uint8Array(name)),
+    cipherKey,
+  };
+}
+
+function base64UrlToBytes(value: string): Uint8Array {
+  const b64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 function randomId(): string {

@@ -22,6 +22,8 @@ import {
   listSubscriptions,
   listTeam,
   listUsers,
+  markPendingPurge,
+  clearPendingPurge,
   removeTeamMember,
   setSubscription,
   updateBugStatus,
@@ -39,6 +41,7 @@ import {
   listAdmins,
   upsertAdmin,
 } from './admins-db';
+import { deleteAdminAsOwner } from './neon-sql';
 import {
   createNeonUser,
   searchAuthUsers,
@@ -198,6 +201,11 @@ export async function handleAdmin(
       return json({ error: 'You cannot delete your own account from here.' }, 400);
     }
 
+    // Durable before anything is deleted: from here until both halves are
+    // confirmed, the account stays findable in the console even if this
+    // request dies, its response is lost, or the operator closes the tab.
+    await markPendingPurge(env.BUCKET, uid, actor);
+
     const result = await deleteUserData(env.BUCKET, uid, actor);
 
     // One call now, where Supabase needed two attempts (RPC, then GoTrue) to
@@ -211,6 +219,7 @@ export async function handleAdmin(
     // unattributed. Incomplete until both halves land.
     const authDeleted = identity.deleted;
     const authError = identity.error;
+    if (authDeleted) await clearPendingPurge(env.BUCKET, uid);
 
     return json({
       // Not unconditionally true: a half-done deletion is not a success, and
@@ -552,18 +561,48 @@ export async function handleAdmin(
       return json({ error: 'You cannot remove your own admin access.' }, 400);
     }
 
-    // Prefer public.admins; if that misses (legacy R2 team, or RLS returned
-    // zero rows), fall through to R2. Returning 404 on the first miss left
-    // listed members undeletable when the list came from R2 / ADMIN_UIDS.
+    // The Data API acts as the caller, so RLS decides what it may delete, and
+    // RLS answers "not allowed" with zero rows rather than an error. A
+    // bootstrap (ADMIN_UIDS) or legacy R2 admin passes requireAdmin above but
+    // may not be allowed by RLS -- and a zero-row result used to read as "not
+    // in Postgres" while the grant stayed in force. So a miss is confirmed,
+    // and finished, as owner: the same trust purge_user_data already runs
+    // under, behind the same requireAdmin check. Supabase used its
+    // service-role key for this; NEON_DATABASE_URL is the equivalent.
     let removedFromDb = false;
     try {
       removedFromDb = await deleteAdmin(env, uid, actor.accessToken);
     } catch {
-      // Postgres unreachable or misconfigured — try R2 below.
+      // Postgres unreachable through the Data API -- the owner path decides.
     }
-    let removedFromR2 = false;
+    let dbConfirmedAbsent = removedFromDb;
+    let dbError: string | null = null;
     if (!removedFromDb) {
-      removedFromR2 = await removeTeamMember(env.BUCKET, uid, actor);
+      try {
+        removedFromDb = await deleteAdminAsOwner(env.NEON_DATABASE_URL, uid);
+        dbConfirmedAbsent = true;
+      } catch (e) {
+        dbError = e instanceof Error ? e.message : String(e);
+      }
+    }
+
+    // Both stores, always: a member can be in each, and stopping at the first
+    // hit left a grant behind in the other.
+    const removedFromR2 = await removeTeamMember(env.BUCKET, uid, actor);
+
+    if (!dbConfirmedAbsent) {
+      // Not a 404 and not a success: whether the Postgres grant still exists
+      // is unknown, and reporting either answer would be a guess.
+      return json(
+        {
+          ok: false,
+          removedFromR2,
+          error:
+            `Could not confirm this member's Postgres admin grant is gone: ${dbError}. ` +
+            'They may still have admin access. Check NEON_DATABASE_URL and try again.',
+        },
+        502,
+      );
     }
     if (!removedFromDb && !removedFromR2) {
       if (parseAdminUids(env.ADMIN_UIDS).has(uid)) {

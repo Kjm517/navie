@@ -194,10 +194,16 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
       // Only a partial deletion is worth remembering: the login is gone, so
       // no list will bring the account back. "Files deleted, login kept"
       // still has a login, and searches still find it.
+      // Kept until a retry actually finishes. A retry whose identity call
+      // errors reports identityDeleted=false, and keying on that alone
+      // dropped an account whose rows were still in Postgres.
       _setUnfinished(
         unfinishedDeletions,
         user,
-        unfinished: !result.authDeleted && result.identityDeleted,
+        unfinished: !result.authDeleted &&
+            (result.identityDeleted ||
+                unfinishedDeletions.state.containsKey(user.uid) ||
+                user.pendingPurge),
       );
       if (mounted) {
         // Three outcomes, not two. The middle one — login gone, rows left
@@ -343,7 +349,7 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
                             shortUid(u.uid),
                             style: AppTokens.mono(size: 10, color: t.textFaint),
                           ),
-                          if (unfinished.containsKey(u.uid))
+                          if (u.pendingPurge || unfinished.containsKey(u.uid))
                             Text(
                               'Deletion unfinished \u2014 delete again',
                               style: TextStyle(fontSize: 11, color: t.pdfBadge),

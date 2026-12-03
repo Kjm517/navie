@@ -162,6 +162,7 @@ class NeonAuthSession {
 
   Future<AuthResult> signInWithEmail(String email, String password) async {
     final generation = _generation;
+    await _abandonPendingOAuth();
     final session = await _post('sign-in', {
       'email': email.trim(),
       'password': password,
@@ -175,6 +176,7 @@ class NeonAuthSession {
     String? displayName,
   }) async {
     final generation = _generation;
+    await _abandonPendingOAuth();
     final name = displayName?.trim();
     final session = await _post('sign-up', {
       'email': email.trim(),
@@ -193,6 +195,14 @@ class NeonAuthSession {
       if (redirect != null && redirect.isNotEmpty) 'redirect': redirect,
     });
   }
+
+  /// Drops the verifier of a Google flow that was started and not finished.
+  ///
+  /// Choosing email instead is a decision about which account this device
+  /// uses. Leaving the verifier in place let that abandoned Google flow
+  /// complete later -- a tab returning, a deep link arriving late -- and
+  /// replace the account the user had just signed into.
+  Future<void> _abandonPendingOAuth() => _prefs.remove(_stateKey);
 
   // ---- Google --------------------------------------------------------------
 
@@ -282,14 +292,21 @@ class NeonAuthSession {
         'no_token' =>
           'Signed in with Google, but the session could not be used. Try again.',
         'exchange_unavailable' =>
-          'Google sign-in is not configured on the server '
-              '(AUTH_CODE_SECRET is missing).',
+          'Google sign-in could not start securely. Update the app and try '
+              'again.',
         _ => 'Google sign-in failed ($error).',
       });
     }
 
     final code = params['code'];
     if (code == null || code.isEmpty) return null;
+
+    // Taken before the first await. Taking it after the verifier removal
+    // below let a sign-out or email sign-in that ran during that await go
+    // unnoticed: the callback adopted the *new* generation and installed its
+    // account over the one the user had just chosen, or straight after they
+    // signed out.
+    final generation = _generation;
 
     // Consumed whatever happens next, so a replayed URL cannot be used twice
     // even if the exchange below fails.
@@ -306,7 +323,6 @@ class NeonAuthSession {
     // Assigning first meant a failed callback for account B left B's session
     // token beside A's cached JWT and user, and the next refresh quietly
     // switched accounts on a flow that had reported failure.
-    final generation = _generation;
     final session = await _post('exchange', {
       'code': code,
       'verifier': verifier,
@@ -390,9 +406,14 @@ class NeonAuthSession {
     _accessToken = null;
     _expiresAt = null;
     _user = null;
+    // Announced before anything is awaited, in the same synchronous step that
+    // cleared the state. Emitting after the awaits let a sign-in that landed
+    // in between announce its user first, and this stale null then told the
+    // sync engine nobody was signed in while that user's credentials were
+    // live.
+    _users.add(null);
     await _prefs.remove(persistKey);
     await _prefs.remove(_stateKey);
-    _users.add(null);
 
     if (sessionToken != null) {
       // Best effort, and deliberately after the local state is already gone:
@@ -518,7 +539,13 @@ class NeonAuthSession {
     // with the same uid and profile, and emitting that tore down the sync
     // engine, built a new one and fired another heartbeat -- once an hour per
     // device, for nothing. Credentials are already updated above.
-    if (!_sameAccount(previous, user)) _users.add(user);
+    // Only if nothing superseded this install while _save() was awaited. A
+    // sign-out in that window has already announced null, and emitting the
+    // user now would leave listeners -- the sync engine picks its account
+    // from these -- on an account that currentUser says is gone.
+    if (!_sameAccount(previous, user) && installed == _generation) {
+      _users.add(user);
+    }
     return (user: user, generation: installed);
   }
 

@@ -326,19 +326,23 @@ live instead of deciding what to build.
 3. Configure your own Google OAuth credentials; Neon's shared ones are test-only.
 4. Fill `NEON_DATA_API_URL`, `NEON_AUTH_BASE_URL` **and `NOTABLY_FILE_ENDPOINT`**
    in `.env`, then run `scripts/sync-env.sh`. The last one is easy to skip
-   because it predates this migration and has a built-in default — but auth now
-   goes through the Worker too, so leaving it unset points sign-in at whichever
-   Worker that default names rather than at your deployment.
+   because it predates this migration and has a built-in default. That default
+   is no longer enough: auth goes through the Worker and sign-in posts
+   passwords to it, so a build that has not named its Worker explicitly stays
+   local-only and the sign-in screen says `NOTABLY_FILE_ENDPOINT` is missing.
 5. `wrangler secret put NEON_API_KEY` and `NEON_DATABASE_URL`; set the four vars in
-   `wrangler.toml`, including `AUTH_REDIRECT_ALLOWLIST`; deploy.
+   `wrangler.toml`, including `AUTH_REDIRECT_ALLOWLIST`; deploy. Then add the
+   lifecycle rule that sweeps codes from abandoned Google sign-ins (they are
+   encrypted at rest, so this is hygiene rather than the only protection):
+   `npx wrangler r2 bucket lifecycle add notably-files auth-codes auth/codes/ --expire-days 1`
 6. Sign up through the app. Watch the Worker log: `resolveJwt` prints a line if the JWT
    came from the body rather than `Set-Auth-Jwt`.
    - **Then test Google specifically, in a browser with no existing session.**
-     Review raised that Neon'''s adapter completes an OAuth *verifier* exchange
-     against a challenge cookie scoped to Neon'''s host — not the Worker'''s. If
+     Review raised that Neon's adapter completes an OAuth *verifier* exchange
+     against a challenge cookie scoped to Neon's host — not the Worker's. If
      that is right, `/auth/google/finish` sees no session cookie and returns
      `no_session` even after a successful Google sign-in, and the flow needs
-     Neon'''s documented handoff rather than a cookie replay. It was left as
+     Neon's documented handoff rather than a cookie replay. It was left as
      built rather than rewritten blind: this is the same undocumented
      behaviour the spike exists to settle, and a second unverified flow is no
      better than the first. Email and password do not go through this path.

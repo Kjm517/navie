@@ -1,13 +1,15 @@
 /**
  * Owner-level SQL, over Neon's HTTP driver.
  *
- * Two jobs only, both of which the Data API cannot do:
+ * Three jobs only, all of which the Data API cannot do:
  *
  *  - reading `neon_auth`, the schema the managed auth service owns (the Data
  *    API exposes `public`),
  *  - running `public.purge_user_data`, which is deliberately not granted to
  *    `authenticated` so that a stolen admin JWT cannot wipe an account's
- *    notes on its own.
+ *    notes on its own,
+ *  - confirming a staff revocation that RLS may have silently refused (see
+ *    `deleteAdminAsOwner`).
  *
  * This connects as the branch owner, which **bypasses RLS by ownership**.
  * Nothing in here may take a user-supplied uid and act on it without the
@@ -121,6 +123,24 @@ export async function purgeUserData(
   if (!target) throw new Error('uid is required.');
   const sql = connect(databaseUrl);
   await sql`select public.purge_user_data(${target})`;
+}
+
+/**
+ * Deletes [uid]'s `public.admins` row as owner. True if a row was removed;
+ * false means none existed -- which, unlike a zero-row Data API delete, is a
+ * confirmed absence rather than a possible RLS refusal.
+ */
+export async function deleteAdminAsOwner(
+  databaseUrl: string | undefined,
+  uid: string,
+): Promise<boolean> {
+  const target = uid.trim();
+  if (!target) throw new Error('uid is required.');
+  const sql = connect(databaseUrl);
+  const rows = (await sql`
+    delete from public.admins where user_id = ${target} returning user_id
+  `) as Array<{ user_id: string }>;
+  return rows.length > 0;
 }
 
 /** Role for [uid] from `public.admins`, read as owner (RLS bypassed). */

@@ -126,6 +126,15 @@ class FakeBucket {
 
 const bucket = () => new FakeBucket() as unknown as R2Bucket;
 
+/** base64url -> latin1, tolerant of anything; for "is it in there" checks. */
+const atobLoose = (v: string) => {
+  try {
+    return atob(v.replace(/-/g, '+').replace(/_/g, '/'));
+  } catch {
+    return '';
+  }
+};
+
 describe('one-time OAuth codes', () => {
   const verifier = 'v_abcdefghijklmnopqrstuvwxyz0123456789';
 
@@ -147,6 +156,24 @@ describe('one-time OAuth codes', () => {
     expect(() => atob(code.replace(/-/g, '+').replace(/_/g, '/'))).not.toThrow();
     const decoded = atob(code.replace(/-/g, '+').replace(/_/g, '/'));
     expect(decoded).not.toContain('sess_secret_value');
+  });
+
+  it('stores nothing a bucket reader could replay', async () => {
+    const b = new FakeBucket();
+    const code = await issueCode(
+      b as unknown as R2Bucket,
+      'sess_readable_secret',
+      await sha256Base64Url(verifier),
+    );
+
+    expect(b.store.size).toBe(1);
+    const [[key, value]] = [...b.store.entries()];
+    // Neither the token nor the challenge is readable at rest...
+    expect(value).not.toContain('sess_readable_secret');
+    expect(atobLoose(value)).not.toContain('sess_readable_secret');
+    // ...and the object name does not give away the code that unlocks it.
+    expect(key.startsWith('auth/codes/')).toBe(true);
+    expect(key).not.toContain(code);
   });
 
   it('cannot be redeemed twice', async () => {
