@@ -22,7 +22,8 @@
  *   POST /auth/refresh        {session_token}           -> Session
  *   POST /auth/sign-out       {session_token}           -> {ok:true}
  *   POST /auth/password-reset {email, redirect?}        -> {ok:true}
- *   POST /auth/google/start   {redirect}                -> {url}
+ *   POST /auth/google/start   {redirect, challenge}     -> {url}
+ *   POST /auth/exchange       {code, verifier}         -> Session
  *   GET  /auth/google/finish?state=…                    -> 302, tokens in #fragment
  *
  * `Session` is `{access_token, expires_at, session_token, user}`. The app keeps
@@ -49,6 +50,14 @@ export interface AuthProxyEnv {
    * token exfiltration endpoint for anyone who can get a user to click a link.
    */
   AUTH_REDIRECT_ALLOWLIST?: string;
+  /**
+   * R2, which holds pending OAuth codes.
+   *
+   * The code in a callback URL is an opaque random id and nothing else; the
+   * session it stands for lives here, server-side, and is deleted when the
+   * code is redeemed.
+   */
+  BUCKET: R2Bucket;
 }
 
 /** The cookie Managed Better Auth sets for a session. */
@@ -93,6 +102,8 @@ export async function handleAuthProxy(
       return signOut(request, base);
     case 'POST /auth/password-reset':
       return passwordReset(request, base, env);
+    case 'POST /auth/exchange':
+      return exchange(request, base, env);
     case 'POST /auth/google/start':
       return googleStart(request, base, env, url);
     case 'GET /auth/google/finish':
@@ -231,8 +242,16 @@ async function googleStart(
     return json({ error: 'That redirect is not allowed.' }, 400);
   }
 
+  // PKCE challenge: base64url(SHA-256(verifier)), where the verifier never
+  // leaves the app. The finish route binds the code it mints to this value,
+  // and /auth/exchange will only redeem that code for whoever can produce
+  // the matching verifier.
+  const challenge = String(body.challenge ?? '').trim().slice(0, 128);
+  if (!challenge) return json({ error: 'challenge is required.' }, 400);
+
   const finish = new URL('/auth/google/finish', url.origin);
   finish.searchParams.set('redirect', redirect);
+  finish.searchParams.set('challenge', challenge);
 
   const res = await fetch(`${base}/sign-in/social`, {
     method: 'POST',
@@ -275,11 +294,17 @@ async function googleFinish(
     return json({ error: 'That redirect is not allowed.' }, 400);
   }
 
+  const challenge = url.searchParams.get('challenge') ?? '';
+  if (!challenge) {
+    // Fail closed. The alternative is the old behaviour -- a reusable session
+    // token in a URL fragment -- and a misconfigured client must not quietly
+    // downgrade to it.
+    return redirectWithFragment(redirect, { error: 'exchange_unavailable' });
+  }
+
   const sessionToken = sessionTokenFromRequest(request);
   if (!sessionToken) {
-    return redirectWithFragment(redirect, {
-      error: 'no_session',
-    });
+    return redirectWithFragment(redirect, { error: 'no_session' });
   }
 
   const resolved = await resolveJwt(base, sessionToken);
@@ -287,10 +312,12 @@ async function googleFinish(
     return redirectWithFragment(redirect, { error: 'no_token' });
   }
 
+  // The fragment carries a code, not a credential. An intercepted code is
+  // useless without the verifier, which only the app that started the flow
+  // has; the previous version put a reusable session_token here, which
+  // anyone who saw the URL could replay against /auth/refresh.
   return redirectWithFragment(redirect, {
-    session_token: sessionToken,
-    access_token: resolved.access_token,
-    expires_at: String(resolved.expires_at),
+    code: await issueCode(env.BUCKET, sessionToken, challenge),
   });
 }
 
@@ -305,14 +332,272 @@ function redirectWithFragment(
   });
 }
 
-/** Prefix match against the allowlist. Empty allowlist denies everything. */
-function isAllowedRedirect(redirect: string, env: AuthProxyEnv): boolean {
+/**
+ * Redeems a one-time code for the session it stands for.
+ *
+ * The code is an opaque random id. Everything it stands for -- the session
+ * token and the PKCE challenge -- lives in R2 under that id and is deleted
+ * on redemption, so a code that has been used is worthless and a code that
+ * has been *seen* reveals nothing.
+ *
+ * The first attempt at this signed a JSON payload with HMAC and put it in
+ * the URL. That was wrong: HMAC proves integrity, not confidentiality, and
+ * anyone who saw the callback could base64-decode the session token straight
+ * out of the code. Signing a credential is not the same as not sending one.
+ */
+async function exchange(
+  request: Request,
+  base: string,
+  env: AuthProxyEnv,
+): Promise<Response> {
+  const body = await readJson(request);
+  const code = String(body.code ?? '').trim();
+  const verifier = String(body.verifier ?? '').trim();
+  if (!code || !verifier) {
+    return json({ error: 'code and verifier are required.' }, 400);
+  }
+
+  const claims = await consumeCode(env.BUCKET, code);
+  if (!claims) return json({ error: 'That sign-in code is not valid.' }, 400);
+  if (claims.exp * 1000 < Date.now()) {
+    return json({ error: 'That sign-in code has expired.' }, 400);
+  }
+  if ((await sha256Base64Url(verifier)) !== claims.ch) {
+    return json({ error: 'That sign-in code is not for this device.' }, 400);
+  }
+
+  const resolved = await resolveJwt(base, claims.st);
+  if (!resolved) return json({ error: 'Session is no longer valid.' }, 401);
+  return json(withSessionToken(resolved, claims.st));
+}
+
+interface CodeClaims {
+  /** Session token. Never leaves the Worker and R2. */
+  st: string;
+  /** PKCE challenge: base64url(SHA-256(verifier)). */
+  ch: string;
+  /** Unix seconds. */
+  exp: number;
+}
+
+/** Two minutes: long enough for a redirect, short enough to matter. */
+const CODE_TTL_SECONDS = 120;
+
+const CODE_PREFIX = 'auth/codes/';
+
+/**
+ * Stores a pending code and returns the opaque id that stands for it.
+ *
+ * The id is the only secret, and the bucket never sees it. The object is
+ * *named* by one HKDF output of the id and *encrypted* (AES-GCM) under
+ * another, so someone with read access to the whole bucket finds a hashed
+ * name and ciphertext -- not a session token they could replay. Only the
+ * holder of the id, which travels in a URL fragment to the device that asked
+ * for it, can find the record or read it.
+ *
+ * Abandoned codes (a flow started and never finished) are not deleted here;
+ * an R2 lifecycle rule on `auth/codes/` expires them. See wrangler.toml. Being
+ * ciphertext, a leftover record is still worthless without its id.
+ */
+export async function issueCode(
+  bucket: R2Bucket,
+  sessionToken: string,
+  challenge: string,
+): Promise<string> {
+  const id = randomId();
+  const claims: CodeClaims = {
+    st: sessionToken,
+    ch: challenge,
+    exp: Math.floor(Date.now() / 1000) + CODE_TTL_SECONDS,
+  };
+  const { objectKey, cipherKey } = await codeKeys(id);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const sealed = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      cipherKey,
+      new TextEncoder().encode(JSON.stringify(claims)),
+    ),
+  );
+  const blob = new Uint8Array(iv.length + sealed.length);
+  blob.set(iv);
+  blob.set(sealed, iv.length);
+  await bucket.put(objectKey, bytesToBase64Url(blob));
+  return id;
+}
+
+/**
+ * Reads a code and deletes it, whether or not the caller goes on to prove
+ * the verifier.
+ *
+ * Deleted first, so a failed redemption burns the code rather than leaving
+ * it for another attempt. R2 has no compare-and-delete, so two redemptions
+ * racing inside the same millisecond could both read it; both would still
+ * need the verifier, and the window is far smaller than the one left by a
+ * code that was never consumed at all.
+ */
+export async function consumeCode(
+  bucket: R2Bucket,
+  id: string,
+): Promise<CodeClaims | null> {
+  // The id arrives from a URL. It no longer forms the key directly, but a
+  // shape check is still the cheapest way to turn garbage away.
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return null;
+
+  const { objectKey, cipherKey } = await codeKeys(id);
+  const object = await bucket.get(objectKey);
+  if (!object) return null;
+  await bucket.delete(objectKey);
+
+  try {
+    const blob = base64UrlToBytes(await object.text());
+    const plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: blob.slice(0, 12) },
+      cipherKey,
+      blob.slice(12),
+    );
+    const claims = JSON.parse(new TextDecoder().decode(plain)) as CodeClaims;
+    if (!claims.st || !claims.ch || typeof claims.exp !== 'number') {
+      return null;
+    }
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+/** Object name and cipher key for a code, both derived from the id alone. */
+async function codeKeys(
+  id: string,
+): Promise<{ objectKey: string; cipherKey: CryptoKey }> {
+  const encoder = new TextEncoder();
+  const material = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(id),
+    { name: 'HKDF' },
+    false,
+    ['deriveBits', 'deriveKey'],
+  );
+  const salt = new Uint8Array(0);
+  const name = await crypto.subtle.deriveBits(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt,
+      info: encoder.encode('notably/auth-code/name'),
+    },
+    material,
+    256,
+  );
+  const cipherKey = await crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt,
+      info: encoder.encode('notably/auth-code/key'),
+    },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+  return {
+    objectKey: CODE_PREFIX + bytesToBase64Url(new Uint8Array(name)),
+    cipherKey,
+  };
+}
+
+function base64UrlToBytes(value: string): Uint8Array {
+  const b64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function randomId(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return bytesToBase64Url(bytes);
+}
+
+export async function sha256Base64Url(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(value),
+  );
+  return bytesToBase64Url(new Uint8Array(digest));
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/**
+ * Is this redirect one we are willing to hand tokens to?
+ *
+ * Compares parsed scheme, host, port and path -- NOT a string prefix. A
+ * prefix match is an open redirect: `http://localhost:pw@attacker.example/`
+ * starts with `http://localhost:`, and the browser reads `localhost:pw` as
+ * userinfo and `attacker.example` as the host. `https://notably.app` matches
+ * `https://notably.app.attacker.example` the same way. Both would have sent
+ * a live session token to an attacker, because `/auth/google/finish` puts
+ * the token in the fragment of whatever this function approves.
+ *
+ * Allowlist entries are origins, optionally with a path prefix:
+ * `notably://auth`, `https://notably.app`, `http://localhost`. An entry with
+ * no port accepts any port, which is what makes a moving dev-server port
+ * workable without weakening the host check. An empty allowlist denies
+ * everything.
+ */
+export function isAllowedRedirect(
+  redirect: string,
+  // Only the list, so this stays callable (and testable) without a bucket.
+  env: Pick<AuthProxyEnv, 'AUTH_REDIRECT_ALLOWLIST'>,
+): boolean {
+  let target: URL;
+  try {
+    target = new URL(redirect);
+  } catch {
+    return false;
+  }
+
+  // Credentials in the authority are the whole trick. Nothing legitimate
+  // needs them here, so refuse before comparing anything else.
+  if (target.username !== '' || target.password !== '') return false;
+
   const allowed = (env.AUTH_REDIRECT_ALLOWLIST ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  if (allowed.length === 0) return false;
-  return allowed.some((prefix) => redirect.startsWith(prefix));
+
+  for (const raw of allowed) {
+    let allow: URL;
+    try {
+      allow = new URL(raw);
+    } catch {
+      // A malformed entry is a misconfiguration, not a reason to let
+      // something through.
+      continue;
+    }
+    if (allow.protocol !== target.protocol) continue;
+    if (allow.hostname.toLowerCase() !== target.hostname.toLowerCase()) {
+      continue;
+    }
+    if (allow.port !== '' && allow.port !== target.port) continue;
+
+    const prefix = allow.pathname.replace(/\/+$/, '');
+    if (prefix !== '') {
+      const path = target.pathname.replace(/\/+$/, '');
+      // Segment-wise, so /authfoo does not match an /auth prefix.
+      if (path !== prefix && !path.startsWith(`${prefix}/`)) continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 // ---- The one undocumented bit ----------------------------------------------
@@ -330,7 +615,7 @@ function isAllowedRedirect(redirect: string, env: AuthProxyEnv): boolean {
  * Returns null when the session is simply not valid any more — the caller
  * turns that into a 401, not a 500.
  */
-async function resolveJwt(
+export async function resolveJwt(
   base: string,
   sessionToken: string,
 ): Promise<{ access_token: string; expires_at: number; user: SessionPayload['user'] } | null> {
@@ -349,34 +634,60 @@ async function resolveJwt(
   // 1. The documented-ish response header.
   const headerJwt = res.headers.get('Set-Auth-Jwt');
 
-  const body = (await res.json().catch(() => null)) as
-    | {
-        session?: { access_token?: string; token?: string; expiresAt?: string };
-        user?: {
-          id?: string;
-          email?: string;
-          name?: string;
-          image?: string;
-          createdAt?: string;
-        };
-        access_token?: string;
-        token?: string;
-      }
-    | null;
-  if (!body) return null;
+  // Read as text and parse here, because `null` and "unparseable" have to be
+  // told apart and `.json().catch(() => null)` collapses them. Better Auth
+  // answers 200 with a literal `null` when there is no session, which must
+  // stay a 401 (the client signs out); a body that will not parse is Neon
+  // having a bad moment, which must be a 502 (the client keeps the session).
+  const text = await res.text();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('get-session returned 200 with an unparseable body.');
+  }
+  if (parsed === null) return null;
+
+  const body = parsed as {
+    session?: { access_token?: string; token?: string; expiresAt?: string };
+    user?: {
+      id?: string;
+      email?: string;
+      name?: string;
+      image?: string;
+      createdAt?: string;
+    };
+    access_token?: string;
+    token?: string;
+  } | null;
+  // Only a literal `null` (handled above) means "no session". `false`, `0`,
+  // a string, an array: none of those is a shape Better Auth sends, so they
+  // are an upstream fault and must not become a 401 that signs the user out.
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw new Error('get-session returned 200 with a non-object body.');
+  }
 
   // 2-4. The shapes the SDK is documented to expose.
-  const jwt =
-    headerJwt ||
-    body.session?.access_token ||
-    body.access_token ||
-    body.session?.token ||
-    body.token;
+  //
+  // Each candidate is shape-checked before it is accepted. `session.token` is
+  // the OPAQUE session identifier on some Better Auth configurations, not a
+  // JWT, and handing that back as `access_token` produced a session the app
+  // accepted and the Data API then rejected on every call -- a failure that
+  // surfaces far from its cause. A bad shape here is better reported as an
+  // upstream error than passed on.
+  const jwt = [
+    headerJwt,
+    body.session?.access_token,
+    body.access_token,
+    body.session?.token,
+    body.token,
+  ].find(looksLikeJwt);
 
   if (!jwt) {
     throw new Error(
       'Neon Auth returned a session but no JWT. Checked the Set-Auth-Jwt header ' +
-        'and session.access_token / access_token / session.token / token. ' +
+        'and session.access_token / access_token / session.token / token; any ' +
+        'value present was not a three-segment JWT. ' +
         'Re-check the Data API token contract (docs/neon-migration.md, Phase 0 step 3).',
     );
   }
@@ -411,6 +722,29 @@ async function resolveJwt(
  * Data API actually enforces. The session's `expiresAt` is a different and
  * much longer clock, so using it would have the app sail past token expiry.
  */
+/**
+ * A three-segment, base64url JWT with a decodable JSON header.
+ *
+ * Not a verification -- the Data API verifies the signature, and this Worker
+ * has no business doing it twice. This only separates a token from an opaque
+ * identifier that happens to be a non-empty string.
+ */
+export function looksLikeJwt(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const parts = value.split('.');
+  if (parts.length !== 3) return false;
+  if (parts.some((p) => p.length === 0)) return false;
+  try {
+    const b64 = parts[0].replace(/-/g, '+').replace(/_/g, '/');
+    const header = JSON.parse(
+      atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)),
+    ) as { alg?: unknown };
+    return typeof header.alg === 'string';
+  } catch {
+    return false;
+  }
+}
+
 function expiryOf(jwt: string, sessionExpiresAt?: string): number {
   const parts = jwt.split('.');
   if (parts.length >= 2) {

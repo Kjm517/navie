@@ -48,15 +48,19 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
     if (auth == null || !kIsWeb) return;
     if (auth.currentUser != null) return;
     final uri = Uri.base;
-    // The Worker returns tokens in the URL *fragment*, not the query string —
-    // a fragment is never sent to a server, so the token stays out of access
-    // logs and `Referer` headers. (The Supabase flow looked for `?code=`.)
+    // The Worker returns a one-time code in the URL *fragment*, not the query
+    // string — a fragment is never sent to a server, so it stays out of
+    // access logs and `Referer` headers.
+    //
+    // `code`, not `session_token`: the callback stopped carrying a credential
+    // when it moved to the PKCE exchange, and this check was left behind
+    // looking for the old key, so every web Google sign-in silently did
+    // nothing on return.
     final params = <String, String>{
       ...uri.queryParameters,
       ...Uri.splitQueryString(uri.fragment),
     };
-    if (!params.containsKey('session_token') &&
-        !params.containsKey('error')) {
+    if (!params.containsKey('code') && !params.containsKey('error')) {
       return;
     }
     await _run((a) async {

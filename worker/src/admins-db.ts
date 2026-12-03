@@ -169,20 +169,34 @@ export async function deleteAdmin(
 export async function deleteAuthUserAndData(
   env: AdminsDbEnv & NeonAuthAdminEnv,
   targetUid: string,
-): Promise<{ deleted: boolean; error?: string }> {
+): Promise<{
+  /** Both halves done. */
+  deleted: boolean;
+  /** The identity specifically — true even when the row purge then failed. */
+  identityDeleted: boolean;
+  error?: string;
+}> {
   const identity = await deleteNeonUser(env, targetUid);
   if (!identity.deleted && identity.error) {
-    return { deleted: false, error: identity.error };
+    return { deleted: false, identityDeleted: false, error: identity.error };
   }
+
+  // No error and not deleted means the management API answered 404: the
+  // identity is not there. On a retry after a half-done deletion that is the
+  // expected answer, and treating it as failure left the console reporting
+  // "the login was not deleted" about a login that is demonstrably gone.
+  // Absent is the state we were asking for.
+  const identityGone = true;
 
   try {
     await purgeUserData(env.NEON_DATABASE_URL, targetUid);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     return {
-      deleted: identity.deleted,
+      deleted: false,
+      identityDeleted: identityGone,
       error: `Identity removed, but clearing their rows failed: ${message}`,
     };
   }
-  return { deleted: identity.deleted };
+  return { deleted: identityGone, identityDeleted: identityGone };
 }

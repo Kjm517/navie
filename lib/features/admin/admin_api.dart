@@ -61,6 +61,7 @@ class AdminUserRow {
     this.lastSeenAt,
     this.plan,
     this.premiumExpiresAt,
+    this.pendingPurge = false,
   });
 
   final String uid;
@@ -73,6 +74,10 @@ class AdminUserRow {
   final String? plan;
   final String? premiumExpiresAt;
 
+  /// Deletion began and the account's rows are not confirmed gone. Comes
+  /// from a durable marker on the Worker, so it outlives this console.
+  final bool pendingPurge;
+
   factory AdminUserRow.fromJson(Map<String, dynamic> json) {
     return AdminUserRow(
       uid: json['uid'] as String,
@@ -84,6 +89,7 @@ class AdminUserRow {
       isPremium: json['isPremium'] as bool? ?? false,
       plan: json['plan'] as String?,
       premiumExpiresAt: json['premiumExpiresAt'] as String?,
+      pendingPurge: json['pendingPurge'] as bool? ?? false,
     );
   }
 }
@@ -91,11 +97,16 @@ class AdminUserRow {
 class AdminDeleteUserResult {
   const AdminDeleteUserResult({
     required this.authDeleted,
+    this.identityDeleted = false,
     this.deletedObjects = 0,
     this.authError,
   });
 
   final bool authDeleted;
+
+  /// The login specifically. True with [authDeleted] false means the identity
+  /// went but the database rows did not — the operator has to know which.
+  final bool identityDeleted;
   final int deletedObjects;
   final String? authError;
 }
@@ -653,6 +664,7 @@ class AdminApiService {
     final body = await _decode(response);
     return AdminDeleteUserResult(
       authDeleted: body['authDeleted'] as bool? ?? false,
+      identityDeleted: body['identityDeleted'] as bool? ?? false,
       deletedObjects: body['deletedObjects'] as int? ?? 0,
       authError: body['authError'] as String?,
     );
