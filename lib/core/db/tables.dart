@@ -290,6 +290,18 @@ class FlashcardDecks extends Table with SyncedTable {
   /// "42 cards". Written whenever cards are added or removed.
   IntColumn get cardCount => integer().withDefault(const Constant(0))();
 
+  /// The account this deck belongs to; null until the device signs in, when
+  /// the sync engine adopts it. Same pattern as [Documents.ownerUid]: the
+  /// local database is shared by every account that signs in on this device,
+  /// and without it the next account could read this one's decks.
+  TextColumn get ownerUid => text().nullable()();
+
+  /// True when the deck came out of AI generation rather than being made by
+  /// hand. Only these count against the free and trial allowance, and they
+  /// keep counting after deletion (rows are soft-deleted), so deleting a
+  /// generated deck does not hand the generation back.
+  BoolColumn get generated => boolean().withDefault(const Constant(false))();
+
   DateTimeColumn get createdAt =>
       dateTime().withDefault(currentDateAndTime)();
 

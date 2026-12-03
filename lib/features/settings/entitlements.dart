@@ -136,6 +136,7 @@ final entitlementProvider = FutureProvider<UserEntitlement>((ref) async {
       );
       final decks = await _countDecks(
         db,
+        ownerUid: user?.uid,
         since: trialStart,
         until: trialEnd,
       );
@@ -154,7 +155,7 @@ final entitlementProvider = FutureProvider<UserEntitlement>((ref) async {
   final now = DateTime.now();
   final monthStart = DateTime(now.year, now.month, 1);
   final used = await _countQuizzes(db, since: monthStart);
-  final decks = await _countDecks(db, since: monthStart);
+  final decks = await _countDecks(db, ownerUid: user?.uid, since: monthStart);
   return UserEntitlement(
     tier: EntitlementTier.free,
     quizUsed: used,
@@ -182,19 +183,32 @@ Future<int> _countQuizzes(
   return row.read(count) ?? 0;
 }
 
-/// Decks *created* in a window.
+/// Deck *generations* in a window.
 ///
 /// Counts on `createdAt`, not `updatedAt` as quizzes do: a deck is edited and
 /// reviewed for months, and counting updates would have a single deck consume
 /// the monthly allowance again every time a card was answered.
+///
+/// Only generated decks, and deleted ones included. Counting every live deck
+/// had a hand-made deck use up the allowance without any generation, and
+/// deleting a generated deck give it back. Deletes are soft, so the row is
+/// the durable record that a generation was spent. Scoped to the account,
+/// as the rest of the deck reads are.
 Future<int> _countDecks(
   AppDatabase db, {
+  required String? ownerUid,
   required DateTime since,
   DateTime? until,
 }) async {
-  final count = db.flashcardDecks.id.count();
-  final query = db.selectOnly(db.flashcardDecks)..addColumns([count]);
-  query.where(db.flashcardDecks.deletedAt.isNull());
+  final decks = db.flashcardDecks;
+  final count = decks.id.count();
+  final query = db.selectOnly(decks)..addColumns([count]);
+  query.where(decks.generated.equals(true));
+  query.where(
+    ownerUid == null
+        ? decks.ownerUid.isNull()
+        : decks.ownerUid.isNull() | decks.ownerUid.equals(ownerUid),
+  );
   query.where(db.flashcardDecks.createdAt.isBiggerOrEqualValue(since));
   if (until != null) {
     query.where(db.flashcardDecks.createdAt.isSmallerThanValue(until));

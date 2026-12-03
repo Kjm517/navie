@@ -5,6 +5,8 @@ import {
   isAllowedRedirect,
   issueCode,
   looksLikeJwt,
+  resetPage,
+  resetSubmit,
   resolveJwt,
   sha256Base64Url,
 } from './neon-auth-proxy';
@@ -252,5 +254,61 @@ describe('resolveJwt body handling', () => {
     await expect(resolveJwt('https://auth.test', 'tok')).rejects.toThrow(
       /unparseable/,
     );
+  });
+});
+
+/**
+ * The reset email used to point at the app's OAuth redirect, where nothing
+ * could take a new password. It now lands on this page.
+ */
+describe('password reset page', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const submit = (fields: Record<string, string>) => {
+    const body = new URLSearchParams(fields);
+    return new Request('https://w.test/auth/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+  };
+
+  it('escapes the token into the form', async () => {
+    const res = resetPage(new URL('https://w.test/auth/reset?token=a"><script>x</script>'));
+    const html = await res.text();
+    expect(html).not.toContain('<script>x');
+    expect(html).toContain('&quot;&gt;&lt;script&gt;');
+    expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+  });
+
+  it('explains an expired link instead of showing a form', async () => {
+    const res = resetPage(new URL('https://w.test/auth/reset?error=INVALID_TOKEN'));
+    expect(res.status).toBe(400);
+    expect(await res.text()).not.toContain('<form');
+  });
+
+  it('refuses mismatched passwords without calling upstream', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const res = await resetSubmit(
+      submit({ token: 't', password: 'longenough1', confirm: 'different11' }),
+      'https://auth.test',
+    );
+    expect(res.status).toBe(400);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('sends the new password and token to Better Auth', async () => {
+    const fetchSpy = vi.fn(async () => new Response('{"status":true}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const res = await resetSubmit(
+      submit({ token: 'tok_1', password: 'longenough1', confirm: 'longenough1' }),
+      'https://auth.test',
+    );
+    expect(res.status).toBe(200);
+    const [calledUrl, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    expect(calledUrl).toBe('https://auth.test/reset-password');
+    expect(JSON.parse(String(init.body))).toEqual({ newPassword: 'longenough1', token: 'tok_1' });
   });
 });

@@ -3,12 +3,19 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/providers.dart';
 import '../../core/ai/ai_gateway_client.dart';
 import '../../core/db/database.dart';
+import '../auth/providers.dart';
 import 'flashcard_generator.dart';
 import 'flashcards_repository.dart';
 import 'srs.dart';
 
+/// Scoped to the signed-in account, like the library: rebuilt (and
+/// re-filtered) the moment someone signs in or out.
 final flashcardsRepositoryProvider = Provider<FlashcardsRepository>((ref) {
-  return FlashcardsRepository(ref.watch(databaseProvider));
+  final user = ref.watch(authStateProvider).asData?.value;
+  return FlashcardsRepository(
+    ref.watch(databaseProvider),
+    ownerUid: user?.uid,
+  );
 });
 
 /// A deck plus what is waiting in it right now.
@@ -51,9 +58,9 @@ class DeckSummary {
 final deckSummariesProvider = StreamProvider<List<DeckSummary>>((ref) {
   final db = ref.watch(databaseProvider);
 
-  final decks = (db.select(db.flashcardDecks)
-        ..where((d) => d.deletedAt.isNull()))
-      .watch();
+  // Through the repository, so the list is the signed-in account's decks and
+  // not every deck on this device.
+  final decks = ref.watch(flashcardsRepositoryProvider).watchDecks();
 
   return decks.asyncMap((rows) async {
     if (rows.isEmpty) return const <DeckSummary>[];
@@ -150,6 +157,7 @@ class FlashcardDeckGenerator {
       cards: cards,
       documentId: documentId,
       sourceLabel: sourceLabel,
+      generated: true,
     );
   }
 }

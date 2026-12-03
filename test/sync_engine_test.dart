@@ -12,6 +12,8 @@ import 'package:notably/core/sync/sync_state.dart';
 import 'package:notably/features/editor/data/stroke_repository.dart';
 import 'package:notably/features/editor/quiz/quiz_history_repository.dart';
 import 'package:notably/features/editor/quiz/quiz_models.dart';
+import 'package:notably/features/flashcards/flashcards_repository.dart';
+import 'package:notably/features/flashcards/srs.dart';
 import 'package:uuid/uuid.dart';
 
 /// In-memory stand-in for Firestore so two engines can share a cloud.
@@ -27,6 +29,10 @@ class MemoryRemoteStore implements RemoteStore {
   final Map<String, Uint8List> ink = {};
   final Map<String, String> inkRemoteKeys = {};
   final Map<String, DateTime> inkUpdatedAt = {};
+
+  /// Runs before an upsert is stored, to simulate a write landing while an
+  /// upload is in flight.
+  Future<void> Function(RemoteCollection collection)? beforeUpsert;
 
   /// Counts round trips so a regression back to one-request-per-page shows up
   /// as a number rather than as a slow app.
@@ -76,6 +82,7 @@ class MemoryRemoteStore implements RemoteStore {
     List<RemoteRecord> records, {
     String? parentId,
   }) async {
+    await beforeUpsert?.call(collection);
     for (final record in records) {
       switch (collection) {
         case RemoteCollection.documents:
@@ -941,5 +948,61 @@ void main() {
     expect(prefs, isNotNull);
     expect(prefs!.payload, contains('sticker-1'));
     expect(prefs.payload, contains('5.5'));
+  });
+
+  test('a review answered while its card uploads is not lost', () async {
+    final repo = FlashcardsRepository(deviceA);
+    final deckId = await repo.createDeck(
+      title: 'Deck',
+      cards: const [DraftCard(front: 'Q', back: 'A')],
+    );
+    final card = (await repo.cardsIn(deckId)).single;
+
+    // The learner answers "Again" while the first upload of this card is
+    // still in flight.
+    var answered = false;
+    cloud.beforeUpsert = (collection) async {
+      if (collection != RemoteCollection.flashcards || answered) return;
+      answered = true;
+      await repo.recordReview(card, ReviewGrade.again);
+    };
+
+    final sync = engine(deviceA);
+    await sync.syncNow();
+    sync.dispose();
+
+    // Acknowledging the older upload must not clear the newer schedule.
+    final local = (await repo.cardsIn(deckId)).single;
+    expect(local.lapses, 1);
+    expect(local.dirty, isTrue);
+
+    cloud.beforeUpsert = null;
+    final again = engine(deviceA);
+    await again.syncNow();
+    again.dispose();
+    expect(cloud.flashcards[card.id]!.data['lapses'], 1);
+  });
+
+  test("another account's decks never upload under this one", () async {
+    final other = FlashcardsRepository(deviceA, ownerUid: 'user-2');
+    final theirs = await other.createDeck(
+      title: 'Theirs',
+      cards: const [DraftCard(front: 'Q', back: 'A')],
+    );
+    final mine = await FlashcardsRepository(deviceA).createDeck(
+      title: 'Made before sign-in',
+      cards: const [DraftCard(front: 'Q', back: 'A')],
+    );
+
+    final sync = engine(deviceA);
+    await sync.syncNow();
+    sync.dispose();
+
+    expect(cloud.flashcardDecks.keys, contains(mine));
+    expect(cloud.flashcardDecks.keys, isNot(contains(theirs)));
+    expect(
+      cloud.flashcards.values.map((r) => r.data['deckId']),
+      everyElement(mine),
+    );
   });
 }

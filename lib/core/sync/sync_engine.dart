@@ -483,6 +483,7 @@ class SyncEngine {
   Future<void> _push({bool full = false}) async {
     _emitProgress(0.05, 'Claiming documents…');
     await _claimUnownedDocuments();
+    await _claimUnownedDecks();
     _emitProgress(0.15, 'Uploading documents…');
     await _pushDocuments();
     _emitProgress(0.25, 'Uploading pages…');
@@ -538,12 +539,30 @@ class SyncEngine {
     await _clearDirty(_db.quizAttempts, rows.map((q) => q.id));
   }
 
+  /// Decks made before sign-in carry no owner; adopt them for this account,
+  /// as [_claimUnownedDocuments] does for notes. Another account's decks are
+  /// left alone -- they are never this account's to upload.
+  Future<void> _claimUnownedDecks() async {
+    await (_db.update(_db.flashcardDecks)..where((d) => d.ownerUid.isNull()))
+        .write(
+      FlashcardDecksCompanion(
+        ownerUid: Value(uid),
+        dirty: const Value(true),
+        updatedAt: Value(DateTime.now()),
+      ),
+    );
+  }
+
   /// Decks. Small rows - a title, a count and a source label - so they ride
   /// up whole on every change.
+  ///
+  /// Only this account's. The local database is shared by every account that
+  /// signs in on the device, and without the owner filter a deck the previous
+  /// account edited offline was uploaded into the next account's library.
   Future<void> _pushFlashcardDecks() async {
-    final rows = await (_db.select(
-      _db.flashcardDecks,
-    )..where((d) => d.dirty.equals(true))).get();
+    final rows = await (_db.select(_db.flashcardDecks)
+          ..where((d) => d.dirty.equals(true) & d.ownerUid.equals(uid)))
+        .get();
     if (rows.isEmpty) return;
 
     await _remote.upsert(RemoteCollection.flashcardDecks, [
@@ -557,11 +576,12 @@ class SyncEngine {
             'title': d.title,
             'sourceLabel': d.sourceLabel,
             'cardCount': d.cardCount,
+            'generated': d.generated,
             'createdAt': d.createdAt.toIso8601String(),
           },
         ),
     ]);
-    await _clearDirty(_db.flashcardDecks, rows.map((d) => d.id));
+    await _acknowledgeUploaded(_db.flashcardDecks, rows, (d) => d.id);
   }
 
   /// Cards, each carrying its own review schedule.
@@ -571,9 +591,13 @@ class SyncEngine {
   /// not overwrite each other's answers. Last-writer-wins on a whole-deck
   /// document would do exactly that.
   Future<void> _pushFlashcards() async {
-    final rows = await (_db.select(
-      _db.flashcards,
-    )..where((c) => c.dirty.equals(true))).get();
+    // Cards belong to whoever owns their deck.
+    final ownDecks = _db.selectOnly(_db.flashcardDecks)
+      ..addColumns([_db.flashcardDecks.id])
+      ..where(_db.flashcardDecks.ownerUid.equals(uid));
+    final rows = await (_db.select(_db.flashcards)
+          ..where((c) => c.dirty.equals(true) & c.deckId.isInQuery(ownDecks)))
+        .get();
     if (rows.isEmpty) return;
 
     await _remote.upsert(RemoteCollection.flashcards, [
@@ -598,7 +622,39 @@ class SyncEngine {
           },
         ),
     ]);
-    await _clearDirty(_db.flashcards, rows.map((c) => c.id));
+    await _acknowledgeUploaded(_db.flashcards, rows, (c) => c.id);
+  }
+
+  /// Clears `dirty` on each uploaded row *only if it is still the version
+  /// that was uploaded*.
+  ///
+  /// [_clearDirty] matches on id alone. A review answered while the upload
+  /// was in flight wrote a newer schedule with dirty=true, the
+  /// acknowledgement then cleared it, and the newer schedule never left the
+  /// device -- the older echo from the server could not repair it either,
+  /// because last-writer-wins rejects it. Compared inside a transaction so a
+  /// write cannot land between the check and the clear; rows that changed
+  /// stay dirty, and the run is flagged so the follow-up sync takes them.
+  Future<void> _acknowledgeUploaded<T extends Table, D extends DataClass>(
+    TableInfo<T, D> table,
+    List<D> uploaded,
+    String Function(D) idOf,
+  ) async {
+    if (uploaded.isEmpty) return;
+    final changedSinceRead = await _db.transaction(() async {
+      final idColumn = table.columnsByName['id']! as GeneratedColumn<String>;
+      final current = await (_db.select(table)
+            ..where((_) => idColumn.isIn(uploaded.map(idOf))))
+          .get();
+      final byId = {for (final row in current) idOf(row): row};
+      final unchanged = [
+        for (final row in uploaded)
+          if (byId[idOf(row)] == row) idOf(row),
+      ];
+      await _clearDirty(table, unchanged);
+      return unchanged.length < uploaded.length;
+    });
+    if (changedSinceRead) _missedUpdate = true;
   }
 
   /// Brings decks down.
@@ -643,6 +699,10 @@ class SyncEngine {
               sourceLabel: Value(record.data['sourceLabel'] as String? ?? ''),
               cardCount:
                   Value((record.data['cardCount'] as num?)?.toInt() ?? 0),
+              // Pulled under this account's credentials, so it is this
+              // account's deck.
+              ownerUid: Value(uid),
+              generated: Value(record.data['generated'] as bool? ?? false),
               createdAt: Value(
                 DateTime.tryParse(record.data['createdAt'] as String? ?? '') ??
                     record.updatedAt,

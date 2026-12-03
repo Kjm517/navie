@@ -21,7 +21,9 @@
  *   POST /auth/sign-in        {email, password}         -> Session
  *   POST /auth/refresh        {session_token}           -> Session
  *   POST /auth/sign-out       {session_token}           -> {ok:true}
- *   POST /auth/password-reset {email, redirect?}        -> {ok:true}
+ *   POST /auth/password-reset {email}                   -> {ok:true}
+ *   GET  /auth/reset?token=…                            -> HTML form
+ *   POST /auth/reset          (form) token, password    -> HTML result
  *   POST /auth/google/start   {redirect, challenge}     -> {url}
  *   POST /auth/exchange       {code, verifier}         -> Session
  *   GET  /auth/google/finish?state=…                    -> 302, tokens in #fragment
@@ -101,7 +103,11 @@ export async function handleAuthProxy(
     case 'POST /auth/sign-out':
       return signOut(request, base);
     case 'POST /auth/password-reset':
-      return passwordReset(request, base, env);
+      return passwordReset(request, base, url);
+    case 'GET /auth/reset':
+      return resetPage(url);
+    case 'POST /auth/reset':
+      return resetSubmit(request, base);
     case 'POST /auth/exchange':
       return exchange(request, base, env);
     case 'POST /auth/google/start':
@@ -191,16 +197,19 @@ async function signOut(request: Request, base: string): Promise<Response> {
 async function passwordReset(
   request: Request,
   base: string,
-  env: AuthProxyEnv,
+  url: URL,
 ): Promise<Response> {
   const body = await readJson(request);
   const email = String(body.email ?? '').trim().toLowerCase();
   if (!email) return json({ error: 'email is required.' }, 400);
 
-  const redirect = String(body.redirect ?? '').trim();
-  const redirectTo = redirect && isAllowedRedirect(redirect, env)
-    ? redirect
-    : undefined;
+  // Always this Worker's own reset page, whatever the client asks for. The
+  // app used to pass its OAuth redirect here, and nothing at that address
+  // could take a new password: users got the email and could not finish.
+  // A page served from here works on whichever device opens the email --
+  // which is often not the one that asked -- and leaves no client-chosen
+  // destination for a reset token to be sent to.
+  const redirectTo = new URL('/auth/reset', url.origin).toString();
 
   const res = await fetch(`${base}/request-password-reset`, {
     method: 'POST',
@@ -217,6 +226,127 @@ async function passwordReset(
     );
   }
   return json({ ok: true });
+}
+
+// ---- Password reset page ---------------------------------------------------
+
+/** Better Auth's default minimum; checked here too so the page can say so. */
+const MIN_PASSWORD_LENGTH = 8;
+
+/**
+ * Where the reset email lands. Better Auth verifies the emailed link, then
+ * redirects here with `?token=` -- or `?error=INVALID_TOKEN` for a stale one.
+ */
+export function resetPage(url: URL): Response {
+  const token = url.searchParams.get('token') ?? '';
+  if (url.searchParams.get('error') || !token) {
+    return resetHtml(
+      'This reset link has expired',
+      '<p>Reset links work once and only for a short while. Request a new '
+        + 'one from the sign-in screen in Notably.</p>',
+      400,
+    );
+  }
+  return resetHtml('Choose a new password', resetForm(token));
+}
+
+export async function resetSubmit(
+  request: Request,
+  base: string,
+): Promise<Response> {
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return resetHtml('Something went wrong', '<p>Open the link from your email again.</p>', 400);
+  }
+  const token = String(form.get('token') ?? '');
+  const password = String(form.get('password') ?? '');
+  const confirm = String(form.get('confirm') ?? '');
+
+  if (!token) {
+    return resetHtml('This reset link has expired', '<p>Request a new one from Notably.</p>', 400);
+  }
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return resetHtml(
+      'Choose a new password',
+      `<p class="error">Use at least ${MIN_PASSWORD_LENGTH} characters.</p>${resetForm(token)}`,
+      400,
+    );
+  }
+  if (password !== confirm) {
+    return resetHtml(
+      'Choose a new password',
+      `<p class="error">The two passwords did not match.</p>${resetForm(token)}`,
+      400,
+    );
+  }
+
+  const res = await fetch(`${base}/reset-password`, {
+    method: 'POST',
+    headers: jsonHeaders(),
+    body: JSON.stringify({ newPassword: password, token }),
+  });
+  if (!res.ok) {
+    console.error(`reset-password upstream returned ${res.status}:`, await res.text());
+    return resetHtml(
+      'This reset link has expired',
+      '<p>Your password was not changed. Request a new link from the sign-in '
+        + 'screen in Notably.</p>',
+      400,
+    );
+  }
+  return resetHtml(
+    'Password changed',
+    '<p>You can now sign in to Notably with your new password.</p>',
+  );
+}
+
+function resetForm(token: string): string {
+  return `<form method="post" action="/auth/reset">
+  <input type="hidden" name="token" value="${escapeHtml(token)}">
+  <label>New password<input type="password" name="password" autocomplete="new-password" minlength="${MIN_PASSWORD_LENGTH}" required autofocus></label>
+  <label>Confirm<input type="password" name="confirm" autocomplete="new-password" minlength="${MIN_PASSWORD_LENGTH}" required></label>
+  <button type="submit">Change password</button>
+</form>`;
+}
+
+function resetHtml(title: string, body: string, status = 200): Response {
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>${escapeHtml(title)} - Notably</title>
+<style>
+body{font:16px/1.5 system-ui,sans-serif;max-width:26rem;margin:12vh auto;padding:0 1.25rem;color:#1d1d1f;background:#f6f6f4}
+h1{font-size:1.35rem;margin:0 0 1rem}label{display:block;margin:.9rem 0 0;font-size:.9rem;color:#555}
+input[type=password]{display:block;width:100%;box-sizing:border-box;margin-top:.3rem;padding:.65rem .75rem;font:inherit;border:1px solid #ccc;border-radius:12px;background:#fff}
+button{margin-top:1.25rem;width:100%;padding:.75rem;font:inherit;font-weight:600;border:0;border-radius:12px;background:#4f46e5;color:#fff}
+.error{color:#b42318}
+</style></head>
+<body><h1>${escapeHtml(title)}</h1>${body}</body></html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      // The token is in this page's URL: never cache it, never leak it in a
+      // Referer, never let another site frame the form.
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Frame-Options': 'DENY',
+      'Content-Security-Policy':
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    },
+  });
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 // ---- Google ----------------------------------------------------------------

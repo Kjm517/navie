@@ -270,4 +270,44 @@ void main() {
       expect(decks.map((d) => d.id), [linked]);
     });
   });
+
+  group('one sitting', () {
+    test('a card answered Again twice keeps both lapses', () async {
+      final id = await repo.createDeck(title: 'Deck', cards: draft(1));
+      final card = (await repo.cardsIn(id)).single;
+      final at = DateTime.utc(2026, 1, 1);
+
+      // The study screen re-queues the card it was handed back; the original
+      // snapshot is deliberately reused here to prove the stored row wins.
+      await repo.recordReview(card, ReviewGrade.again, now: at);
+      final saved = await repo.recordReview(card, ReviewGrade.again, now: at);
+
+      expect(saved.lapses, 2);
+      expect((await repo.cardsIn(id)).single.lapses, 2);
+      expect(saved.ease, lessThan(2.5));
+    });
+  });
+
+  group('accounts on one device', () {
+    test("decks are not readable by another account", () async {
+      final a = FlashcardsRepository(db, ownerUid: 'a');
+      final b = FlashcardsRepository(db, ownerUid: 'b');
+      final aDeck = await a.createDeck(title: 'A', cards: draft(1));
+
+      expect(await b.watchDecks().first, isEmpty);
+      expect(await b.deck(aDeck), isNull);
+      expect((await a.watchDecks().first).single.id, aDeck);
+    });
+
+    test('generated decks are marked, hand-made ones are not', () async {
+      final made = await repo.createDeck(title: 'Hand', cards: draft(1));
+      final gen = await repo.createDeck(
+        title: 'AI',
+        cards: draft(1),
+        generated: true,
+      );
+      expect((await repo.deck(made))!.generated, isFalse);
+      expect((await repo.deck(gen))!.generated, isTrue);
+    });
+  });
 }

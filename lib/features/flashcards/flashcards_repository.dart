@@ -25,17 +25,27 @@ class DraftCard {
 /// row leave this device — see `SyncedTable` and `sync_engine.dart`. Forget
 /// that on one path and the change simply never syncs, silently.
 class FlashcardsRepository {
-  FlashcardsRepository(this._db, [Uuid? uuid]) : _uuid = uuid ?? const Uuid();
+  FlashcardsRepository(this._db, {Uuid? uuid, this.ownerUid})
+      : _uuid = uuid ?? const Uuid();
 
   final AppDatabase _db;
   final Uuid _uuid;
+
+  /// The signed-in account, or null in local-only mode. Reads see this
+  /// account's decks plus unowned ones (made before sign-in, adopted on the
+  /// next sync) -- never another account's.
+  final String? ownerUid;
+
+  Expression<bool> _owned($FlashcardDecksTable d) => ownerUid == null
+      ? d.ownerUid.isNull()
+      : d.ownerUid.isNull() | d.ownerUid.equals(ownerUid!);
 
   // ---- Reads ---------------------------------------------------------------
 
   /// Decks, newest first. Soft-deleted ones are excluded.
   Stream<List<FlashcardDeck>> watchDecks() {
     final q = _db.select(_db.flashcardDecks)
-      ..where((d) => d.deletedAt.isNull())
+      ..where((d) => d.deletedAt.isNull() & _owned(d))
       ..orderBy([(d) => OrderingTerm.desc(d.createdAt)]);
     return q.watch();
   }
@@ -43,7 +53,10 @@ class FlashcardsRepository {
   /// Decks generated from one document.
   Stream<List<FlashcardDeck>> watchDecksForDocument(String documentId) {
     final q = _db.select(_db.flashcardDecks)
-      ..where((d) => d.documentId.equals(documentId) & d.deletedAt.isNull())
+      ..where(
+        (d) =>
+            d.documentId.equals(documentId) & d.deletedAt.isNull() & _owned(d),
+      )
       ..orderBy([(d) => OrderingTerm.desc(d.createdAt)]);
     return q.watch();
   }
@@ -64,7 +77,7 @@ class FlashcardsRepository {
 
   Future<FlashcardDeck?> deck(String deckId) {
     return (_db.select(_db.flashcardDecks)
-          ..where((d) => d.id.equals(deckId)))
+          ..where((d) => d.id.equals(deckId) & _owned(d)))
         .getSingleOrNull();
   }
 
@@ -80,6 +93,7 @@ class FlashcardsRepository {
     required List<DraftCard> cards,
     String? documentId,
     String sourceLabel = '',
+    bool generated = false,
   }) async {
     final deckId = _uuid.v4();
     final now = DateTime.now();
@@ -92,6 +106,8 @@ class FlashcardsRepository {
               title: title,
               sourceLabel: Value(sourceLabel),
               cardCount: Value(cards.length),
+              ownerUid: Value(ownerUid),
+              generated: Value(generated),
               createdAt: Value(now),
               updatedAt: Value(now),
             ),
@@ -252,25 +268,37 @@ class FlashcardsRepository {
   /// The deck row is deliberately *not* touched: a review changes nothing
   /// the deck list displays, and marking the deck dirty on every answer would
   /// push a redundant record for each card reviewed.
-  Future<void> recordReview(
+  ///
+  /// Schedules from the row as stored, not from [card]: the study screen
+  /// re-queues a card answered "Again" and shows it a second time in the
+  /// same sitting, and scheduling from that stale snapshot overwrote the
+  /// lapse and the reduced ease the first answer had just saved. Returns the
+  /// card as now stored, for the caller to re-queue.
+  Future<Flashcard> recordReview(
     Flashcard card,
     ReviewGrade grade, {
     DateTime? now,
-  }) async {
-    final next = applyReview(srsStateOf(card), grade, now: now);
-    await (_db.update(_db.flashcards)..where((c) => c.id.equals(card.id)))
-        .write(
-      FlashcardsCompanion(
-        ease: Value(next.ease),
-        intervalDays: Value(next.intervalDays),
-        repetitions: Value(next.repetitions),
-        lapses: Value(next.lapses),
+  }) {
+    return _db.transaction(() async {
+      final stored = await (_db.select(_db.flashcards)
+            ..where((c) => c.id.equals(card.id)))
+          .getSingleOrNull();
+      final current = stored ?? card;
+      final next = applyReview(srsStateOf(current), grade, now: now);
+      final updated = current.copyWith(
+        ease: next.ease,
+        intervalDays: next.intervalDays,
+        repetitions: next.repetitions,
+        lapses: next.lapses,
         dueAt: Value(next.dueAt),
         lastReviewedAt: Value(next.lastReviewedAt),
-        updatedAt: Value(next.lastReviewedAt ?? DateTime.now()),
-        dirty: const Value(true),
-      ),
-    );
+        updatedAt: next.lastReviewedAt ?? DateTime.now(),
+        dirty: true,
+      );
+      await (_db.update(_db.flashcards)..where((c) => c.id.equals(card.id)))
+          .write(updated.toCompanion(false));
+      return updated;
+    });
   }
 }
 

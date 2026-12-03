@@ -154,8 +154,11 @@ class NeonAuthSession {
   }
 
   Future<void> dispose() async {
-    await _users.close();
+    // The client first, and the stream without waiting: close() on a
+    // broadcast controller completes only once every listener is done, and a
+    // paused listener would otherwise keep the HTTP client open for good.
     _client.close();
+    unawaited(_users.close());
   }
 
   // ---- Email + password ----------------------------------------------------
@@ -189,11 +192,8 @@ class NeonAuthSession {
     );
   }
 
-  Future<void> sendPasswordReset(String email, {String? redirect}) async {
-    await _post('password-reset', {
-      'email': email.trim(),
-      if (redirect != null && redirect.isNotEmpty) 'redirect': redirect,
-    });
+  Future<void> sendPasswordReset(String email) async {
+    await _post('password-reset', {'email': email.trim()});
   }
 
   /// Drops the verifier of a Google flow that was started and not finished.

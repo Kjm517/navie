@@ -324,6 +324,12 @@ live instead of deciding what to build.
    both break auth requests). Enable Data API + Managed Better Auth on `main`.
 2. Run `neon/schema.sql`. Check `neon_auth."user"` vs `neon_auth.users_sync`.
 3. Configure your own Google OAuth credentials; Neon's shared ones are test-only.
+   Then add the Worker's HTTPS origin (e.g. `https://notably-files.<account>.workers.dev`)
+   under **Neon Auth → Configuration → Domains**. Neon checks the `callbackURL`
+   that `/auth/google/start` sends and the reset link's `redirectTo` (the
+   Worker's own `/auth/reset` page) against that list, and rejects both on a
+   fresh branch without it. `AUTH_REDIRECT_ALLOWLIST` is a separate control —
+   the Worker-to-app hop — and does not replace this.
 4. Fill `NEON_DATA_API_URL`, `NEON_AUTH_BASE_URL` **and `NOTABLY_FILE_ENDPOINT`**
    in `.env`, then run `scripts/sync-env.sh`. The last one is easy to skip
    because it predates this migration and has a built-in default. That default

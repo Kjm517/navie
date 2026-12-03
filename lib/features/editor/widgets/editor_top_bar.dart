@@ -405,6 +405,12 @@ class EditorTopBar extends ConsumerWidget implements PreferredSizeWidget {
           onFlashcards: onFlashcards,
         ),
       ] else ...[
+        if (onFlashcards != null)
+          _BarIcon(
+            icon: Icons.style_rounded,
+            tooltip: 'Make flashcards',
+            onPressed: onFlashcards!,
+          ),
         _BarIcon(
           icon: bookmarked
               ? Icons.bookmark_rounded
@@ -472,6 +478,9 @@ class EditorTopBar extends ConsumerWidget implements PreferredSizeWidget {
         readingMode: readingMode,
         onToggleReadingMode: onToggleReadingMode,
         horizontalIcon: true,
+        // Phones and portrait tablets have no other way in: without this the
+        // feature simply did not exist on them.
+        onFlashcards: onFlashcards,
       ),
     ];
   }

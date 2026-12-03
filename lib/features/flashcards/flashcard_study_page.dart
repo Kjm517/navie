@@ -37,6 +37,10 @@ class _FlashcardStudyPageState extends ConsumerState<FlashcardStudyPage> {
   int _answered = 0;
   int _again = 0;
 
+  /// A grade is being written. Two quick taps used to record the same card
+  /// twice and advance twice, skipping the card after it.
+  bool _grading = false;
+
   /// Cards seen in this sitting, so the summary can say something true about
   /// it rather than about the deck.
   final Set<String> _seen = {};
@@ -67,21 +71,36 @@ class _FlashcardStudyPageState extends ConsumerState<FlashcardStudyPage> {
 
   Future<void> _grade(ReviewGrade grade) async {
     final card = _current;
-    if (card == null) return;
+    if (card == null || _grading) return;
+    setState(() => _grading = true);
 
-    await ref
-        .read(flashcardsRepositoryProvider)
-        .recordReview(card, grade);
+    final Flashcard saved;
+    try {
+      saved = await ref
+          .read(flashcardsRepositoryProvider)
+          .recordReview(card, grade);
+    } catch (e) {
+      // Not advanced: the card is still on screen to grade again.
+      if (mounted) {
+        setState(() => _grading = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not save that answer: $e')),
+        );
+      }
+      return;
+    }
     if (!mounted) return;
 
     setState(() {
+      _grading = false;
       _seen.add(card.id);
       _answered++;
       if (grade == ReviewGrade.again) {
         _again++;
         // Back to the end of this sitting, not to tomorrow: the correction
-        // is only useful while it is fresh.
-        _queue.add(card);
+        // is only useful while it is fresh. The *saved* card, so its second
+        // answer schedules from the lapse just recorded.
+        _queue.add(saved);
       }
       _index++;
       _revealed = false;
@@ -124,7 +143,7 @@ class _FlashcardStudyPageState extends ConsumerState<FlashcardStudyPage> {
                   position: _index + 1,
                   total: _queue.length,
                   onReveal: () => setState(() => _revealed = true),
-                  onGrade: _grade,
+                  onGrade: _grading ? null : _grade,
                 ),
     );
   }
@@ -145,7 +164,9 @@ class _CardView extends StatelessWidget {
   final int position;
   final int total;
   final VoidCallback onReveal;
-  final void Function(ReviewGrade) onGrade;
+
+  /// Null while an answer is being saved, which disables the grade buttons.
+  final void Function(ReviewGrade)? onGrade;
 
   @override
   Widget build(BuildContext context) {
@@ -256,7 +277,7 @@ class _CardView extends StatelessWidget {
 class _GradeBar extends StatelessWidget {
   const _GradeBar({required this.onGrade, required this.state});
 
-  final void Function(ReviewGrade) onGrade;
+  final void Function(ReviewGrade)? onGrade;
   final SrsState state;
 
   @override
@@ -273,7 +294,7 @@ class _GradeBar extends StatelessWidget {
                 borderRadius: BorderRadius.circular(Radii.control),
                 child: InkWell(
                   borderRadius: BorderRadius.circular(Radii.control),
-                  onTap: () => onGrade(grade),
+                  onTap: onGrade == null ? null : () => onGrade!(grade),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(vertical: 12),
                     child: Column(

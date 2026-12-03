@@ -95,8 +95,11 @@ class AuthRepository {
   }) =>
       _session.signUpWithEmail(email, password, displayName: displayName);
 
+  /// The Worker decides where the emailed link lands -- its own reset page --
+  /// so the app no longer passes a redirect: nothing in the app could take a
+  /// new password, and the email is often opened on another device anyway.
   Future<void> sendPasswordReset(String email) =>
-      _session.sendPasswordReset(email, redirect: oauthRedirect());
+      _session.sendPasswordReset(email);
 
   // ---- Google --------------------------------------------------------------
 

@@ -6373,6 +6373,32 @@ class $FlashcardDecksTable extends FlashcardDecks
     requiredDuringInsert: false,
     defaultValue: const Constant(0),
   );
+  static const VerificationMeta _ownerUidMeta = const VerificationMeta(
+    'ownerUid',
+  );
+  @override
+  late final GeneratedColumn<String> ownerUid = GeneratedColumn<String>(
+    'owner_uid',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _generatedMeta = const VerificationMeta(
+    'generated',
+  );
+  @override
+  late final GeneratedColumn<bool> generated = GeneratedColumn<bool>(
+    'generated',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("generated" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
   static const VerificationMeta _createdAtMeta = const VerificationMeta(
     'createdAt',
   );
@@ -6396,6 +6422,8 @@ class $FlashcardDecksTable extends FlashcardDecks
     title,
     sourceLabel,
     cardCount,
+    ownerUid,
+    generated,
     createdAt,
   ];
   @override
@@ -6471,6 +6499,18 @@ class $FlashcardDecksTable extends FlashcardDecks
         cardCount.isAcceptableOrUnknown(data['card_count']!, _cardCountMeta),
       );
     }
+    if (data.containsKey('owner_uid')) {
+      context.handle(
+        _ownerUidMeta,
+        ownerUid.isAcceptableOrUnknown(data['owner_uid']!, _ownerUidMeta),
+      );
+    }
+    if (data.containsKey('generated')) {
+      context.handle(
+        _generatedMeta,
+        generated.isAcceptableOrUnknown(data['generated']!, _generatedMeta),
+      );
+    }
     if (data.containsKey('created_at')) {
       context.handle(
         _createdAtMeta,
@@ -6522,6 +6562,14 @@ class $FlashcardDecksTable extends FlashcardDecks
         DriftSqlType.int,
         data['${effectivePrefix}card_count'],
       )!,
+      ownerUid: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}owner_uid'],
+      ),
+      generated: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}generated'],
+      )!,
       createdAt: attachedDatabase.typeMapping.read(
         DriftSqlType.dateTime,
         data['${effectivePrefix}created_at'],
@@ -6556,6 +6604,18 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
   /// Denormalised so the deck list does not have to load every card to show
   /// "42 cards". Written whenever cards are added or removed.
   final int cardCount;
+
+  /// The account this deck belongs to; null until the device signs in, when
+  /// the sync engine adopts it. Same pattern as [Documents.ownerUid]: the
+  /// local database is shared by every account that signs in on this device,
+  /// and without it the next account could read this one's decks.
+  final String? ownerUid;
+
+  /// True when the deck came out of AI generation rather than being made by
+  /// hand. Only these count against the free and trial allowance, and they
+  /// keep counting after deletion (rows are soft-deleted), so deleting a
+  /// generated deck does not hand the generation back.
+  final bool generated;
   final DateTime createdAt;
   const FlashcardDeck({
     required this.updatedAt,
@@ -6567,6 +6627,8 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
     required this.title,
     required this.sourceLabel,
     required this.cardCount,
+    this.ownerUid,
+    required this.generated,
     required this.createdAt,
   });
   @override
@@ -6587,6 +6649,10 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
     map['title'] = Variable<String>(title);
     map['source_label'] = Variable<String>(sourceLabel);
     map['card_count'] = Variable<int>(cardCount);
+    if (!nullToAbsent || ownerUid != null) {
+      map['owner_uid'] = Variable<String>(ownerUid);
+    }
+    map['generated'] = Variable<bool>(generated);
     map['created_at'] = Variable<DateTime>(createdAt);
     return map;
   }
@@ -6608,6 +6674,10 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
       title: Value(title),
       sourceLabel: Value(sourceLabel),
       cardCount: Value(cardCount),
+      ownerUid: ownerUid == null && nullToAbsent
+          ? const Value.absent()
+          : Value(ownerUid),
+      generated: Value(generated),
       createdAt: Value(createdAt),
     );
   }
@@ -6627,6 +6697,8 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
       title: serializer.fromJson<String>(json['title']),
       sourceLabel: serializer.fromJson<String>(json['sourceLabel']),
       cardCount: serializer.fromJson<int>(json['cardCount']),
+      ownerUid: serializer.fromJson<String?>(json['ownerUid']),
+      generated: serializer.fromJson<bool>(json['generated']),
       createdAt: serializer.fromJson<DateTime>(json['createdAt']),
     );
   }
@@ -6643,6 +6715,8 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
       'title': serializer.toJson<String>(title),
       'sourceLabel': serializer.toJson<String>(sourceLabel),
       'cardCount': serializer.toJson<int>(cardCount),
+      'ownerUid': serializer.toJson<String?>(ownerUid),
+      'generated': serializer.toJson<bool>(generated),
       'createdAt': serializer.toJson<DateTime>(createdAt),
     };
   }
@@ -6657,6 +6731,8 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
     String? title,
     String? sourceLabel,
     int? cardCount,
+    Value<String?> ownerUid = const Value.absent(),
+    bool? generated,
     DateTime? createdAt,
   }) => FlashcardDeck(
     updatedAt: updatedAt ?? this.updatedAt,
@@ -6670,6 +6746,8 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
     title: title ?? this.title,
     sourceLabel: sourceLabel ?? this.sourceLabel,
     cardCount: cardCount ?? this.cardCount,
+    ownerUid: ownerUid.present ? ownerUid.value : this.ownerUid,
+    generated: generated ?? this.generated,
     createdAt: createdAt ?? this.createdAt,
   );
   FlashcardDeck copyWithCompanion(FlashcardDecksCompanion data) {
@@ -6689,6 +6767,8 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
           ? data.sourceLabel.value
           : this.sourceLabel,
       cardCount: data.cardCount.present ? data.cardCount.value : this.cardCount,
+      ownerUid: data.ownerUid.present ? data.ownerUid.value : this.ownerUid,
+      generated: data.generated.present ? data.generated.value : this.generated,
       createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
     );
   }
@@ -6705,6 +6785,8 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
           ..write('title: $title, ')
           ..write('sourceLabel: $sourceLabel, ')
           ..write('cardCount: $cardCount, ')
+          ..write('ownerUid: $ownerUid, ')
+          ..write('generated: $generated, ')
           ..write('createdAt: $createdAt')
           ..write(')'))
         .toString();
@@ -6721,6 +6803,8 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
     title,
     sourceLabel,
     cardCount,
+    ownerUid,
+    generated,
     createdAt,
   );
   @override
@@ -6736,6 +6820,8 @@ class FlashcardDeck extends DataClass implements Insertable<FlashcardDeck> {
           other.title == this.title &&
           other.sourceLabel == this.sourceLabel &&
           other.cardCount == this.cardCount &&
+          other.ownerUid == this.ownerUid &&
+          other.generated == this.generated &&
           other.createdAt == this.createdAt);
 }
 
@@ -6749,6 +6835,8 @@ class FlashcardDecksCompanion extends UpdateCompanion<FlashcardDeck> {
   final Value<String> title;
   final Value<String> sourceLabel;
   final Value<int> cardCount;
+  final Value<String?> ownerUid;
+  final Value<bool> generated;
   final Value<DateTime> createdAt;
   final Value<int> rowid;
   const FlashcardDecksCompanion({
@@ -6761,6 +6849,8 @@ class FlashcardDecksCompanion extends UpdateCompanion<FlashcardDeck> {
     this.title = const Value.absent(),
     this.sourceLabel = const Value.absent(),
     this.cardCount = const Value.absent(),
+    this.ownerUid = const Value.absent(),
+    this.generated = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.rowid = const Value.absent(),
   });
@@ -6774,6 +6864,8 @@ class FlashcardDecksCompanion extends UpdateCompanion<FlashcardDeck> {
     required String title,
     this.sourceLabel = const Value.absent(),
     this.cardCount = const Value.absent(),
+    this.ownerUid = const Value.absent(),
+    this.generated = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : id = Value(id),
@@ -6788,6 +6880,8 @@ class FlashcardDecksCompanion extends UpdateCompanion<FlashcardDeck> {
     Expression<String>? title,
     Expression<String>? sourceLabel,
     Expression<int>? cardCount,
+    Expression<String>? ownerUid,
+    Expression<bool>? generated,
     Expression<DateTime>? createdAt,
     Expression<int>? rowid,
   }) {
@@ -6801,6 +6895,8 @@ class FlashcardDecksCompanion extends UpdateCompanion<FlashcardDeck> {
       if (title != null) 'title': title,
       if (sourceLabel != null) 'source_label': sourceLabel,
       if (cardCount != null) 'card_count': cardCount,
+      if (ownerUid != null) 'owner_uid': ownerUid,
+      if (generated != null) 'generated': generated,
       if (createdAt != null) 'created_at': createdAt,
       if (rowid != null) 'rowid': rowid,
     });
@@ -6816,6 +6912,8 @@ class FlashcardDecksCompanion extends UpdateCompanion<FlashcardDeck> {
     Value<String>? title,
     Value<String>? sourceLabel,
     Value<int>? cardCount,
+    Value<String?>? ownerUid,
+    Value<bool>? generated,
     Value<DateTime>? createdAt,
     Value<int>? rowid,
   }) {
@@ -6829,6 +6927,8 @@ class FlashcardDecksCompanion extends UpdateCompanion<FlashcardDeck> {
       title: title ?? this.title,
       sourceLabel: sourceLabel ?? this.sourceLabel,
       cardCount: cardCount ?? this.cardCount,
+      ownerUid: ownerUid ?? this.ownerUid,
+      generated: generated ?? this.generated,
       createdAt: createdAt ?? this.createdAt,
       rowid: rowid ?? this.rowid,
     );
@@ -6864,6 +6964,12 @@ class FlashcardDecksCompanion extends UpdateCompanion<FlashcardDeck> {
     if (cardCount.present) {
       map['card_count'] = Variable<int>(cardCount.value);
     }
+    if (ownerUid.present) {
+      map['owner_uid'] = Variable<String>(ownerUid.value);
+    }
+    if (generated.present) {
+      map['generated'] = Variable<bool>(generated.value);
+    }
     if (createdAt.present) {
       map['created_at'] = Variable<DateTime>(createdAt.value);
     }
@@ -6885,6 +6991,8 @@ class FlashcardDecksCompanion extends UpdateCompanion<FlashcardDeck> {
           ..write('title: $title, ')
           ..write('sourceLabel: $sourceLabel, ')
           ..write('cardCount: $cardCount, ')
+          ..write('ownerUid: $ownerUid, ')
+          ..write('generated: $generated, ')
           ..write('createdAt: $createdAt, ')
           ..write('rowid: $rowid')
           ..write(')'))
@@ -11771,6 +11879,8 @@ typedef $$FlashcardDecksTableCreateCompanionBuilder =
       required String title,
       Value<String> sourceLabel,
       Value<int> cardCount,
+      Value<String?> ownerUid,
+      Value<bool> generated,
       Value<DateTime> createdAt,
       Value<int> rowid,
     });
@@ -11785,6 +11895,8 @@ typedef $$FlashcardDecksTableUpdateCompanionBuilder =
       Value<String> title,
       Value<String> sourceLabel,
       Value<int> cardCount,
+      Value<String?> ownerUid,
+      Value<bool> generated,
       Value<DateTime> createdAt,
       Value<int> rowid,
     });
@@ -11879,6 +11991,16 @@ class $$FlashcardDecksTableFilterComposer
 
   ColumnFilters<int> get cardCount => $composableBuilder(
     column: $table.cardCount,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get ownerUid => $composableBuilder(
+    column: $table.ownerUid,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get generated => $composableBuilder(
+    column: $table.generated,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -11985,6 +12107,16 @@ class $$FlashcardDecksTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get ownerUid => $composableBuilder(
+    column: $table.ownerUid,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<bool> get generated => $composableBuilder(
+    column: $table.generated,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<DateTime> get createdAt => $composableBuilder(
     column: $table.createdAt,
     builder: (column) => ColumnOrderings(column),
@@ -12050,6 +12182,12 @@ class $$FlashcardDecksTableAnnotationComposer
 
   GeneratedColumn<int> get cardCount =>
       $composableBuilder(column: $table.cardCount, builder: (column) => column);
+
+  GeneratedColumn<String> get ownerUid =>
+      $composableBuilder(column: $table.ownerUid, builder: (column) => column);
+
+  GeneratedColumn<bool> get generated =>
+      $composableBuilder(column: $table.generated, builder: (column) => column);
 
   GeneratedColumn<DateTime> get createdAt =>
       $composableBuilder(column: $table.createdAt, builder: (column) => column);
@@ -12142,6 +12280,8 @@ class $$FlashcardDecksTableTableManager
                 Value<String> title = const Value.absent(),
                 Value<String> sourceLabel = const Value.absent(),
                 Value<int> cardCount = const Value.absent(),
+                Value<String?> ownerUid = const Value.absent(),
+                Value<bool> generated = const Value.absent(),
                 Value<DateTime> createdAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => FlashcardDecksCompanion(
@@ -12154,6 +12294,8 @@ class $$FlashcardDecksTableTableManager
                 title: title,
                 sourceLabel: sourceLabel,
                 cardCount: cardCount,
+                ownerUid: ownerUid,
+                generated: generated,
                 createdAt: createdAt,
                 rowid: rowid,
               ),
@@ -12168,6 +12310,8 @@ class $$FlashcardDecksTableTableManager
                 required String title,
                 Value<String> sourceLabel = const Value.absent(),
                 Value<int> cardCount = const Value.absent(),
+                Value<String?> ownerUid = const Value.absent(),
+                Value<bool> generated = const Value.absent(),
                 Value<DateTime> createdAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => FlashcardDecksCompanion.insert(
@@ -12180,6 +12324,8 @@ class $$FlashcardDecksTableTableManager
                 title: title,
                 sourceLabel: sourceLabel,
                 cardCount: cardCount,
+                ownerUid: ownerUid,
+                generated: generated,
                 createdAt: createdAt,
                 rowid: rowid,
               ),
