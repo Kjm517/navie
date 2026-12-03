@@ -144,12 +144,22 @@ async function fetchJwks(baseUrl: string, force: boolean): Promise<Jwk[]> {
     return cached.keys;
   }
 
-  const res = await fetch(`${baseUrl}/.well-known/jwks.json`, {
-    headers: { Accept: 'application/json' },
-  });
+  // A stale key beats a 401 to the app: signatures stay verifiable across a
+  // brief JWKS outage, and a rotated-out key just fails the check below.
+  // Both failure shapes get the same treatment -- an upstream 5xx and a
+  // connection that never answered are the same event as far as this Worker
+  // is concerned, and only catching the first turned a dropped connection
+  // into "not signed in" for a token that was perfectly valid.
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/.well-known/jwks.json`, {
+      headers: { Accept: 'application/json' },
+    });
+  } catch (e) {
+    if (cached && cached.keys.length > 0) return cached.keys;
+    throw new Error(`Failed to reach JWKS: ${(e as Error).message}`);
+  }
   if (!res.ok) {
-    // A stale key beats a 500 to the app: signatures stay verifiable across a
-    // brief JWKS outage, and a rotated-out key just fails the check below.
     if (cached && cached.keys.length > 0) return cached.keys;
     throw new Error(`Failed to fetch JWKS (${res.status}).`);
   }
@@ -178,6 +188,9 @@ async function verifyAgainstJwks(
   if (!jwk) throw new Error('No JWKS key matches this token.');
 
   const key = await importVerifyKey(jwk, header.alg);
+  if (header.alg === 'EdDSA') {
+    return crypto.subtle.verify('Ed25519', key, signature, data);
+  }
   if (header.alg === 'ES256') {
     return crypto.subtle.verify(
       { name: 'ECDSA', hash: 'SHA-256' },
@@ -202,6 +215,17 @@ function selectKey(keys: Jwk[], header: JwtHeader): Jwk | undefined {
 
 function importVerifyKey(jwk: Jwk, alg: string): Promise<CryptoKey> {
   switch (alg) {
+    case 'EdDSA':
+      // Neon documents EdDSA for Managed Better Auth. Workers expose it as
+      // Ed25519; the JWK is OKP/Ed25519 rather than EC, so it cannot share
+      // the ES256 branch.
+      return crypto.subtle.importKey(
+        'jwk',
+        jwk,
+        { name: 'Ed25519' },
+        false,
+        ['verify'],
+      );
     case 'ES256':
       return crypto.subtle.importKey(
         'jwk',

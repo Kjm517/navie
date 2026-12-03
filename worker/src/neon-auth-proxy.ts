@@ -22,7 +22,7 @@
  *   POST /auth/refresh        {session_token}           -> Session
  *   POST /auth/sign-out       {session_token}           -> {ok:true}
  *   POST /auth/password-reset {email, redirect?}        -> {ok:true}
- *   POST /auth/google/start   {redirect}                -> {url}
+ *   POST /auth/google/start   {redirect, state}         -> {url}
  *   GET  /auth/google/finish?state=…                    -> 302, tokens in #fragment
  *
  * `Session` is `{access_token, expires_at, session_token, user}`. The app keeps
@@ -231,8 +231,14 @@ async function googleStart(
     return json({ error: 'That redirect is not allowed.' }, 400);
   }
 
+  // Opaque to this Worker: the app mints it, we carry it, the app checks it
+  // came back. It is what stops a crafted callback URL from signing someone
+  // into an account they did not ask for -- see googleFinish.
+  const state = String(body.state ?? '').trim().slice(0, 128);
+
   const finish = new URL('/auth/google/finish', url.origin);
   finish.searchParams.set('redirect', redirect);
+  if (state) finish.searchParams.set('state', state);
 
   const res = await fetch(`${base}/sign-in/social`, {
     method: 'POST',
@@ -275,22 +281,29 @@ async function googleFinish(
     return json({ error: 'That redirect is not allowed.' }, 400);
   }
 
+  const carried = url.searchParams.get('state') ?? '';
   const sessionToken = sessionTokenFromRequest(request);
   if (!sessionToken) {
     return redirectWithFragment(redirect, {
       error: 'no_session',
+      if_state: carried,
     });
   }
 
   const resolved = await resolveJwt(base, sessionToken);
   if (!resolved) {
-    return redirectWithFragment(redirect, { error: 'no_token' });
+    return redirectWithFragment(redirect, {
+      error: 'no_token',
+      if_state: carried,
+    });
   }
 
+  const state = url.searchParams.get('state') ?? '';
   return redirectWithFragment(redirect, {
     session_token: sessionToken,
     access_token: resolved.access_token,
     expires_at: String(resolved.expires_at),
+    if_state: state,
   });
 }
 
@@ -305,14 +318,64 @@ function redirectWithFragment(
   });
 }
 
-/** Prefix match against the allowlist. Empty allowlist denies everything. */
-function isAllowedRedirect(redirect: string, env: AuthProxyEnv): boolean {
+/**
+ * Is this redirect one we are willing to hand tokens to?
+ *
+ * Compares parsed scheme, host, port and path -- NOT a string prefix. A
+ * prefix match is an open redirect: `http://localhost:pw@attacker.example/`
+ * starts with `http://localhost:`, and the browser reads `localhost:pw` as
+ * userinfo and `attacker.example` as the host. `https://notably.app` matches
+ * `https://notably.app.attacker.example` the same way. Both would have sent
+ * a live session token to an attacker, because `/auth/google/finish` puts
+ * the token in the fragment of whatever this function approves.
+ *
+ * Allowlist entries are origins, optionally with a path prefix:
+ * `notably://auth`, `https://notably.app`, `http://localhost`. An entry with
+ * no port accepts any port, which is what makes a moving dev-server port
+ * workable without weakening the host check. An empty allowlist denies
+ * everything.
+ */
+export function isAllowedRedirect(redirect: string, env: AuthProxyEnv): boolean {
+  let target: URL;
+  try {
+    target = new URL(redirect);
+  } catch {
+    return false;
+  }
+
+  // Credentials in the authority are the whole trick. Nothing legitimate
+  // needs them here, so refuse before comparing anything else.
+  if (target.username !== '' || target.password !== '') return false;
+
   const allowed = (env.AUTH_REDIRECT_ALLOWLIST ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  if (allowed.length === 0) return false;
-  return allowed.some((prefix) => redirect.startsWith(prefix));
+
+  for (const raw of allowed) {
+    let allow: URL;
+    try {
+      allow = new URL(raw);
+    } catch {
+      // A malformed entry is a misconfiguration, not a reason to let
+      // something through.
+      continue;
+    }
+    if (allow.protocol !== target.protocol) continue;
+    if (allow.hostname.toLowerCase() !== target.hostname.toLowerCase()) {
+      continue;
+    }
+    if (allow.port !== '' && allow.port !== target.port) continue;
+
+    const prefix = allow.pathname.replace(/\/+$/, '');
+    if (prefix !== '') {
+      const path = target.pathname.replace(/\/+$/, '');
+      // Segment-wise, so /authfoo does not match an /auth prefix.
+      if (path !== prefix && !path.startsWith(`${prefix}/`)) continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 // ---- The one undocumented bit ----------------------------------------------
@@ -366,17 +429,26 @@ async function resolveJwt(
   if (!body) return null;
 
   // 2-4. The shapes the SDK is documented to expose.
-  const jwt =
-    headerJwt ||
-    body.session?.access_token ||
-    body.access_token ||
-    body.session?.token ||
-    body.token;
+  //
+  // Each candidate is shape-checked before it is accepted. `session.token` is
+  // the OPAQUE session identifier on some Better Auth configurations, not a
+  // JWT, and handing that back as `access_token` produced a session the app
+  // accepted and the Data API then rejected on every call -- a failure that
+  // surfaces far from its cause. A bad shape here is better reported as an
+  // upstream error than passed on.
+  const jwt = [
+    headerJwt,
+    body.session?.access_token,
+    body.access_token,
+    body.session?.token,
+    body.token,
+  ].find(looksLikeJwt);
 
   if (!jwt) {
     throw new Error(
       'Neon Auth returned a session but no JWT. Checked the Set-Auth-Jwt header ' +
-        'and session.access_token / access_token / session.token / token. ' +
+        'and session.access_token / access_token / session.token / token; any ' +
+        'value present was not a three-segment JWT. ' +
         'Re-check the Data API token contract (docs/neon-migration.md, Phase 0 step 3).',
     );
   }
@@ -411,6 +483,29 @@ async function resolveJwt(
  * Data API actually enforces. The session's `expiresAt` is a different and
  * much longer clock, so using it would have the app sail past token expiry.
  */
+/**
+ * A three-segment, base64url JWT with a decodable JSON header.
+ *
+ * Not a verification -- the Data API verifies the signature, and this Worker
+ * has no business doing it twice. This only separates a token from an opaque
+ * identifier that happens to be a non-empty string.
+ */
+export function looksLikeJwt(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const parts = value.split('.');
+  if (parts.length !== 3) return false;
+  if (parts.some((p) => p.length === 0)) return false;
+  try {
+    const b64 = parts[0].replace(/-/g, '+').replace(/_/g, '/');
+    const header = JSON.parse(
+      atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)),
+    ) as { alg?: unknown };
+    return typeof header.alg === 'string';
+  } catch {
+    return false;
+  }
+}
+
 function expiryOf(jwt: string, sessionExpiresAt?: string): number {
   const parts = jwt.split('.');
   if (parts.length >= 2) {

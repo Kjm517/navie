@@ -324,7 +324,11 @@ live instead of deciding what to build.
    both break auth requests). Enable Data API + Managed Better Auth on `main`.
 2. Run `neon/schema.sql`. Check `neon_auth."user"` vs `neon_auth.users_sync`.
 3. Configure your own Google OAuth credentials; Neon's shared ones are test-only.
-4. Fill `NEON_DATA_API_URL` and `NEON_AUTH_BASE_URL` in `.env`, run `scripts/sync-env.sh`.
+4. Fill `NEON_DATA_API_URL`, `NEON_AUTH_BASE_URL` **and `NOTABLY_FILE_ENDPOINT`**
+   in `.env`, then run `scripts/sync-env.sh`. The last one is easy to skip
+   because it predates this migration and has a built-in default — but auth now
+   goes through the Worker too, so leaving it unset points sign-in at whichever
+   Worker that default names rather than at your deployment.
 5. `wrangler secret put NEON_API_KEY` and `NEON_DATABASE_URL`; set the four vars in
    `wrangler.toml`, including `AUTH_REDIRECT_ALLOWLIST`; deploy.
 6. Sign up through the app. Watch the Worker log: `resolveJwt` prints a line if the JWT

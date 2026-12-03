@@ -5,6 +5,7 @@
 /// and the session importing the repository. `auth_repository.dart` re-exports
 /// this file, so every existing `import '.../auth_repository.dart'` still
 /// resolves `AppUser`, `AuthResult` and `AuthFailure` exactly as before.
+library;
 
 /// Result of a sign-in or sign-up attempt.
 class AuthResult {
@@ -37,8 +38,18 @@ class AppUser {
 
 /// Something went wrong signing in, with a message safe to show the user.
 class AuthFailure implements Exception {
-  const AuthFailure(this.message);
+  const AuthFailure(this.message, {this.sessionRejected = false});
+
   final String message;
+
+  /// True only when the server explicitly refused the session (401/403).
+  ///
+  /// The distinction decides whether the session is discarded or kept for a
+  /// retry. A network error, a 500 and a rejected session all surfaced as the
+  /// same failure before, so a dropped packet during an ordinary request
+  /// logged the user out with no way back.
+  final bool sessionRejected;
+
   @override
   String toString() => message;
 }

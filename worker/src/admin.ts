@@ -204,7 +204,12 @@ export async function handleAdmin(
     // cover whichever of the two had been set up. Identity and rows both live
     // behind credentials this Worker holds, so there is no fallback to pick.
     const identity = await deleteAuthUserAndData(env, uid);
-    const authDeleted = identity.deleted;
+    // `deleted` reports the IDENTITY only. When the identity goes but the row
+    // purge fails, `deleteAuthUserAndData` returns deleted:true *with* an
+    // error, and reporting that as a clean success left an account that
+    // cannot sign in while its notes sit in Postgres, invisible and
+    // unattributed. Incomplete until both halves land.
+    const authDeleted = identity.deleted && identity.error == null;
     const authError = identity.error;
 
     return json({

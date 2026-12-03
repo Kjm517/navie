@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -67,6 +68,11 @@ class NeonAuthSession {
   AppUser? _user;
   bool _persist = true;
 
+  /// Bumped whenever the signed-in account changes. In-flight refreshes carry
+  /// the value they started with, so a late response cannot act on a session
+  /// that has since been replaced.
+  int _generation = 0;
+
   /// Refresh this far before actual expiry, so a slow request cannot start
   /// with a token that dies mid-flight.
   static const Duration _refreshSkew = Duration(seconds: 60);
@@ -75,10 +81,27 @@ class NeonAuthSession {
 
   /// Emits the current user once the stored session has been read, then on
   /// every change.
+  ///
+  /// Subscribes *before* reading [_user], and buffers anything that arrives
+  /// while the snapshot is being delivered. `yield` then `yield*` looks
+  /// equivalent and is not: a broadcast controller drops events with no
+  /// listener attached, so a sign-in completing between the two left the
+  /// listener believing it was signed out while [currentUser] disagreed.
   Stream<AppUser?> authStateChanges() async* {
-    await _restored;
-    yield _user;
-    yield* _users.stream;
+    final buffered = StreamController<AppUser?>();
+    final sub = _users.stream.listen(buffered.add, onDone: buffered.close);
+    try {
+      await _restored;
+      yield _user;
+      yield* buffered.stream;
+    } finally {
+      await sub.cancel();
+      // Deliberately not awaited. close() on a single-subscription controller
+      // that was never listened to returns a future that completes only once
+      // something listens — and when the consumer took just the first event,
+      // nothing ever will. Awaiting it hung every caller of .first.
+      unawaited(buffered.close());
+    }
   }
 
   // ---- Lifecycle -----------------------------------------------------------
@@ -137,6 +160,7 @@ class NeonAuthSession {
   // ---- Email + password ----------------------------------------------------
 
   Future<AuthResult> signInWithEmail(String email, String password) async {
+    _generation++;
     final session = await _post('sign-in', {
       'email': email.trim(),
       'password': password,
@@ -149,6 +173,7 @@ class NeonAuthSession {
     String password, {
     String? displayName,
   }) async {
+    _generation++;
     final name = displayName?.trim();
     final session = await _post('sign-up', {
       'email': email.trim(),
@@ -178,12 +203,35 @@ class NeonAuthSession {
   /// Split out so the web path can navigate the whole page away — there is no
   /// callback to await there, because completion happens on the next load.
   Future<String> googleAuthorizeUrl(String redirect) async {
-    final body = await _post('google/start', {'redirect': redirect});
+    // A one-time value this device mints, stores, and requires back.
+    //
+    // Without it the callback protocol trusts any valid session token that
+    // turns up in the fragment, so anyone holding their own session could
+    // send a victim a link that signs the victim into *the sender's*
+    // account -- their notes then sync into someone else's library. The
+    // token proves a session exists; this proves the session is the one this
+    // browser asked for.
+    final state = _mintState();
+    await _prefs.setString(_stateKey, state);
+
+    final body = await _post('google/start', {
+      'redirect': redirect,
+      'state': state,
+    });
     final url = body['url'] as String?;
     if (url == null || url.isEmpty) {
       throw const AuthFailure('Could not start Google sign-in.');
     }
     return url;
+  }
+
+  /// Preferences key holding the pending OAuth nonce, per session instance.
+  String get _stateKey => '${persistKey}_oauth_state';
+
+  static String _mintState() {
+    final random = Random.secure();
+    final bytes = List<int>.generate(24, (_) => random.nextInt(256));
+    return base64Url.encode(bytes).replaceAll('=', '');
   }
 
   Future<AuthResult?> signInWithGoogle({
@@ -221,6 +269,7 @@ class NeonAuthSession {
 
     final error = params['error'];
     if (error != null && error.isNotEmpty) {
+      await _prefs.remove(_stateKey);
       throw AuthFailure(switch (error) {
         'no_session' => 'Google sign-in did not complete. Try again.',
         'no_token' =>
@@ -232,11 +281,27 @@ class NeonAuthSession {
     final sessionToken = params['session_token'];
     if (sessionToken == null || sessionToken.isEmpty) return null;
 
+    // Consume the nonce whatever happens next, so a replayed URL cannot be
+    // used twice even if the refresh below fails.
+    final expected = _prefs.getString(_stateKey);
+    await _prefs.remove(_stateKey);
+    if (expected == null || params['if_state'] != expected) {
+      throw const AuthFailure(
+        'That sign-in link did not come from this device. Start sign-in '
+        'again from the app.',
+      );
+    }
+
     // The fragment carries a token that is already minted, but it may have
     // been sitting in a restored browser tab for a while — so take the user
     // record from a fresh refresh rather than trusting the URL for identity.
-    _sessionToken = sessionToken;
+    //
+    // Kept local until that refresh succeeds. Assigning it first meant a
+    // failed callback for account B left B's session token sitting beside
+    // A's cached JWT and user, and the next refresh quietly switched
+    // accounts on a flow that had reported failure.
     final session = await _post('refresh', {'session_token': sessionToken});
+    _sessionToken = sessionToken;
     final user = await _apply(session);
     return AuthResult(user: user, isNewUser: _createdRecently(session));
   }
@@ -258,14 +323,37 @@ class NeonAuthSession {
     final sessionToken = _sessionToken;
     if (sessionToken == null) return null;
 
+    // Which session this refresh belongs to. Sign-out and sign-in both bump
+    // it, so a slow response that lands after the account changed can be
+    // recognised and dropped instead of resurrecting the old user or signing
+    // the new one out.
+    final generation = _generation;
+
     try {
       final session = await _post('refresh', {'session_token': sessionToken});
+      if (generation != _generation) return _accessToken;
       await _apply(session);
       return _accessToken;
     } on AuthFailure catch (e) {
-      // A session the Worker rejects is not coming back. Drop it so the UI
-      // asks for a fresh sign-in instead of retrying forever.
-      debugPrint('Token refresh failed, ending session: $e');
+      if (generation != _generation) return _accessToken;
+
+      if (!e.sessionRejected) {
+        // A dropped connection is not a logout. Keep the session: the caller
+        // sees this attempt fail, and the next one -- once there is a network
+        // again -- can still refresh. Clearing here meant one lost packet
+        // during an ordinary file upload ended the session with no way back.
+        debugPrint('Token refresh failed, keeping session: $e');
+        // A still-valid cached token is better than nothing while offline.
+        final expires = _expiresAt;
+        if (_accessToken != null &&
+            expires != null &&
+            DateTime.now().isBefore(expires)) {
+          return _accessToken;
+        }
+        return null;
+      }
+
+      debugPrint('Session rejected, signing out: $e');
       await signOut();
       return null;
     }
@@ -273,11 +361,13 @@ class NeonAuthSession {
 
   Future<void> signOut() async {
     final sessionToken = _sessionToken;
+    _generation++;
     _sessionToken = null;
     _accessToken = null;
     _expiresAt = null;
     _user = null;
     await _prefs.remove(persistKey);
+    await _prefs.remove(_stateKey);
     _users.add(null);
 
     if (sessionToken != null) {
@@ -308,6 +398,7 @@ class NeonAuthSession {
         body: jsonEncode(body),
       );
     } catch (e) {
+      // Not a rejection: the request never reached anyone who could reject it.
       throw const AuthFailure('Network error. Check your connection.');
     }
 
@@ -326,12 +417,25 @@ class NeonAuthSession {
         message?.isNotEmpty == true
             ? message!
             : 'Could not sign in (${response.statusCode}).',
+        // Only an explicit rejection means the session is gone. A 500 or a
+        // 502 is the Worker having a bad minute, and treating that as
+        // "signed out" is how a blip becomes a logout.
+        sessionRejected: response.statusCode == 401 || response.statusCode == 403,
       );
     }
     return decoded;
   }
 
+  static bool _sameAccount(AppUser? a, AppUser? b) {
+    if (a == null || b == null) return a == b;
+    return a.uid == b.uid &&
+        a.email == b.email &&
+        a.displayName == b.displayName &&
+        a.photoUrl == b.photoUrl;
+  }
+
   Future<AppUser> _apply(Map<String, dynamic> session) async {
+    final previous = _user;
     final access = session['access_token'] as String?;
     final sessionToken = session['session_token'] as String?;
     if (access == null || access.isEmpty) {
@@ -353,7 +457,11 @@ class NeonAuthSession {
     }
 
     if (_persist) await _save();
-    _users.add(user);
+    // Only announce an *account* change. Every refresh builds a fresh AppUser
+    // with the same uid and profile, and emitting that tore down the sync
+    // engine, built a new one and fired another heartbeat -- once an hour per
+    // device, for nothing. Credentials are already updated above.
+    if (!_sameAccount(previous, user)) _users.add(user);
     return user;
   }
 

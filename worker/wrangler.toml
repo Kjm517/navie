@@ -29,11 +29,15 @@ NEON_DATA_API_URL = ""
 NEON_PROJECT_ID = ""
 NEON_BRANCH_ID = ""
 
-# Allowed OAuth redirect prefixes, comma-separated. /auth/google/finish hands
-# tokens back in the URL fragment, so an unvalidated redirect would make this
-# Worker a token-exfiltration endpoint for anyone who can get a user to click a
-# link. An empty value denies every OAuth sign-in.
-AUTH_REDIRECT_ALLOWLIST = "notably://auth,http://localhost:"
+# Allowed OAuth redirect ORIGINS, comma-separated, optionally with a path
+# prefix: notably://auth, https://notably.app, http://localhost. Matched on
+# parsed scheme/host/port/path, never as a string prefix -- a prefix match
+# accepts http://localhost:pw@attacker.example/ and notably.app.attacker.example.
+# An entry with no port accepts any port, which is what makes a moving dev
+# server workable. /auth/google/finish hands tokens back in the URL fragment,
+# so this list is what stops this Worker being a token-exfiltration endpoint.
+# An empty value denies every OAuth sign-in.
+AUTH_REDIRECT_ALLOWLIST = "notably://auth,http://localhost"
 
 # ---------------------------------------------------------------------------
 # Secrets — set with `wrangler secret put <NAME>`, never listed here.
