@@ -209,13 +209,17 @@ export async function handleAdmin(
     // error, and reporting that as a clean success left an account that
     // cannot sign in while its notes sit in Postgres, invisible and
     // unattributed. Incomplete until both halves land.
-    const authDeleted = identity.deleted && identity.error == null;
+    const authDeleted = identity.deleted;
     const authError = identity.error;
 
     return json({
-      ok: true,
+      // Not unconditionally true: a half-done deletion is not a success, and
+      // reporting one let the console say "Deleted" for an account whose rows
+      // are still in Postgres.
+      ok: authDeleted,
       deletedObjects: result.deletedObjects,
       authDeleted,
+      identityDeleted: identity.identityDeleted,
       authError: authDeleted ? null : authError ?? null,
     });
   }

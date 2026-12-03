@@ -22,7 +22,8 @@
  *   POST /auth/refresh        {session_token}           -> Session
  *   POST /auth/sign-out       {session_token}           -> {ok:true}
  *   POST /auth/password-reset {email, redirect?}        -> {ok:true}
- *   POST /auth/google/start   {redirect, state}         -> {url}
+ *   POST /auth/google/start   {redirect, challenge}     -> {url}
+ *   POST /auth/exchange       {code, verifier}         -> Session
  *   GET  /auth/google/finish?state=…                    -> 302, tokens in #fragment
  *
  * `Session` is `{access_token, expires_at, session_token, user}`. The app keeps
@@ -49,6 +50,15 @@ export interface AuthProxyEnv {
    * token exfiltration endpoint for anyone who can get a user to click a link.
    */
   AUTH_REDIRECT_ALLOWLIST?: string;
+  /**
+   * Signing key for the one-time OAuth codes minted by
+   * `/auth/google/finish` and redeemed by `/auth/exchange`.
+   *
+   * Without it the Google flow is refused rather than falling back to
+   * putting a reusable session token in a URL. `wrangler secret put
+   * AUTH_CODE_SECRET`.
+   */
+  AUTH_CODE_SECRET?: string;
 }
 
 /** The cookie Managed Better Auth sets for a session. */
@@ -93,6 +103,8 @@ export async function handleAuthProxy(
       return signOut(request, base);
     case 'POST /auth/password-reset':
       return passwordReset(request, base, env);
+    case 'POST /auth/exchange':
+      return exchange(request, base, env);
     case 'POST /auth/google/start':
       return googleStart(request, base, env, url);
     case 'GET /auth/google/finish':
@@ -231,14 +243,16 @@ async function googleStart(
     return json({ error: 'That redirect is not allowed.' }, 400);
   }
 
-  // Opaque to this Worker: the app mints it, we carry it, the app checks it
-  // came back. It is what stops a crafted callback URL from signing someone
-  // into an account they did not ask for -- see googleFinish.
-  const state = String(body.state ?? '').trim().slice(0, 128);
+  // PKCE challenge: base64url(SHA-256(verifier)), where the verifier never
+  // leaves the app. The finish route binds the code it mints to this value,
+  // and /auth/exchange will only redeem that code for whoever can produce
+  // the matching verifier.
+  const challenge = String(body.challenge ?? '').trim().slice(0, 128);
+  if (!challenge) return json({ error: 'challenge is required.' }, 400);
 
   const finish = new URL('/auth/google/finish', url.origin);
   finish.searchParams.set('redirect', redirect);
-  if (state) finish.searchParams.set('state', state);
+  finish.searchParams.set('challenge', challenge);
 
   const res = await fetch(`${base}/sign-in/social`, {
     method: 'POST',
@@ -281,29 +295,31 @@ async function googleFinish(
     return json({ error: 'That redirect is not allowed.' }, 400);
   }
 
-  const carried = url.searchParams.get('state') ?? '';
+  const challenge = url.searchParams.get('challenge') ?? '';
+  const secret = (env.AUTH_CODE_SECRET ?? '').trim();
+  if (!challenge || !secret) {
+    // Fail closed. The alternative is the old behaviour -- a reusable session
+    // token in a URL fragment -- and a misconfigured Worker must not quietly
+    // downgrade to it.
+    return redirectWithFragment(redirect, { error: 'exchange_unavailable' });
+  }
+
   const sessionToken = sessionTokenFromRequest(request);
   if (!sessionToken) {
-    return redirectWithFragment(redirect, {
-      error: 'no_session',
-      if_state: carried,
-    });
+    return redirectWithFragment(redirect, { error: 'no_session' });
   }
 
   const resolved = await resolveJwt(base, sessionToken);
   if (!resolved) {
-    return redirectWithFragment(redirect, {
-      error: 'no_token',
-      if_state: carried,
-    });
+    return redirectWithFragment(redirect, { error: 'no_token' });
   }
 
-  const state = url.searchParams.get('state') ?? '';
+  // The fragment carries a code, not a credential. An intercepted code is
+  // useless without the verifier, which only the app that started the flow
+  // has; the previous version put a reusable session_token here, which
+  // anyone who saw the URL could replay against /auth/refresh.
   return redirectWithFragment(redirect, {
-    session_token: sessionToken,
-    access_token: resolved.access_token,
-    expires_at: String(resolved.expires_at),
-    if_state: state,
+    code: await mintCode(secret, sessionToken, challenge),
   });
 }
 
@@ -316,6 +332,148 @@ function redirectWithFragment(
     status: 302,
     headers: { Location: `${redirect}#${fragment}` },
   });
+}
+
+/**
+ * Redeems a one-time code for the session it stands for.
+ *
+ * The code is `payload.signature`, signed with [AuthProxyEnv.AUTH_CODE_SECRET]
+ * and carrying the PKCE challenge. It is redeemable only by a caller holding
+ * the verifier, and only for two minutes.
+ *
+ * Still stateless, so "one-time" is enforced by the short window and by the
+ * app discarding its verifier after use, not by a server-side record. That is
+ * weaker than a stored nonce and much stronger than the reusable session
+ * token this replaced.
+ */
+async function exchange(
+  request: Request,
+  base: string,
+  env: AuthProxyEnv,
+): Promise<Response> {
+  const secret = (env.AUTH_CODE_SECRET ?? '').trim();
+  if (!secret) {
+    return json({ error: 'AUTH_CODE_SECRET is not configured.' }, 503);
+  }
+
+  const body = await readJson(request);
+  const code = String(body.code ?? '').trim();
+  const verifier = String(body.verifier ?? '').trim();
+  if (!code || !verifier) {
+    return json({ error: 'code and verifier are required.' }, 400);
+  }
+
+  const claims = await verifyCode(secret, code);
+  if (!claims) return json({ error: 'That sign-in code is not valid.' }, 400);
+  if (claims.exp * 1000 < Date.now()) {
+    return json({ error: 'That sign-in code has expired.' }, 400);
+  }
+  if ((await sha256Base64Url(verifier)) !== claims.ch) {
+    return json({ error: 'That sign-in code is not for this device.' }, 400);
+  }
+
+  const resolved = await resolveJwt(base, claims.st);
+  if (!resolved) return json({ error: 'Session is no longer valid.' }, 401);
+  return json(withSessionToken(resolved, claims.st));
+}
+
+interface CodeClaims {
+  /** Session token. */
+  st: string;
+  /** PKCE challenge. */
+  ch: string;
+  /** Unix seconds. */
+  exp: number;
+}
+
+/** Two minutes: long enough for a redirect, short enough to matter. */
+const CODE_TTL_SECONDS = 120;
+
+export async function mintCode(
+  secret: string,
+  sessionToken: string,
+  challenge: string,
+): Promise<string> {
+  const claims: CodeClaims = {
+    st: sessionToken,
+    ch: challenge,
+    exp: Math.floor(Date.now() / 1000) + CODE_TTL_SECONDS,
+  };
+  const payload = bytesToBase64Url(
+    new TextEncoder().encode(JSON.stringify(claims)),
+  );
+  return `${payload}.${await signHmac(secret, payload)}`;
+}
+
+export async function verifyCode(
+  secret: string,
+  code: string,
+): Promise<CodeClaims | null> {
+  const dot = code.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const payload = code.slice(0, dot);
+  const signature = code.slice(dot + 1);
+
+  const expected = await signHmac(secret, payload);
+  if (!timingSafeEqual(expected, signature)) return null;
+
+  try {
+    const claims = JSON.parse(
+      new TextDecoder().decode(base64UrlToBytes(payload)),
+    ) as CodeClaims;
+    if (!claims.st || !claims.ch || typeof claims.exp !== 'number') {
+      return null;
+    }
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+async function signHmac(secret: string, data: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(data),
+  );
+  return bytesToBase64Url(new Uint8Array(sig));
+}
+
+export async function sha256Base64Url(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(value),
+  );
+  return bytesToBase64Url(new Uint8Array(digest));
+}
+
+/** Length-independent comparison, so a signature cannot be guessed byte by byte. */
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(value: string): Uint8Array {
+  const b64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 /**
@@ -426,7 +584,14 @@ async function resolveJwt(
         token?: string;
       }
     | null;
-  if (!body) return null;
+  if (!body) {
+    // Returning null here would mean "session invalid", which the refresh
+    // route turns into 401 and the client turns into a sign-out. A 200 whose
+    // body will not parse is Neon having a bad moment, not the user's session
+    // ending, so it is raised and surfaces as 502 -- which the client keeps
+    // the session through.
+    throw new Error('get-session returned 200 with an unparseable body.');
+  }
 
   // 2-4. The shapes the SDK is documented to expose.
   //

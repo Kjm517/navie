@@ -169,10 +169,16 @@ export async function deleteAdmin(
 export async function deleteAuthUserAndData(
   env: AdminsDbEnv & NeonAuthAdminEnv,
   targetUid: string,
-): Promise<{ deleted: boolean; error?: string }> {
+): Promise<{
+  /** Both halves done. */
+  deleted: boolean;
+  /** The identity specifically — true even when the row purge then failed. */
+  identityDeleted: boolean;
+  error?: string;
+}> {
   const identity = await deleteNeonUser(env, targetUid);
   if (!identity.deleted && identity.error) {
-    return { deleted: false, error: identity.error };
+    return { deleted: false, identityDeleted: false, error: identity.error };
   }
 
   try {
@@ -180,9 +186,10 @@ export async function deleteAuthUserAndData(
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     return {
-      deleted: identity.deleted,
+      deleted: false,
+      identityDeleted: identity.deleted,
       error: `Identity removed, but clearing their rows failed: ${message}`,
     };
   }
-  return { deleted: identity.deleted };
+  return { deleted: identity.deleted, identityDeleted: identity.deleted };
 }

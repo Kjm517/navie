@@ -149,13 +149,20 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
       final result = await api.deleteUser(user.uid);
       _invalidateUserLists();
       if (mounted) {
-        final suffix = result.authDeleted
-            ? ''
-            : result.authError != null && result.authError!.isNotEmpty
-                ? ' Files removed. Login was not deleted.'
-                : ' Files removed.';
+        // Three outcomes, not two. The middle one — login gone, rows left
+        // behind — used to read as "Login was not deleted", which sent the
+        // operator looking in exactly the wrong place.
+        final String message;
+        if (result.authDeleted) {
+          message = 'Deleted $label.';
+        } else if (result.identityDeleted) {
+          message = 'Partly deleted $label: the login is gone, but their '
+              'data could not be cleared. Try the delete again.';
+        } else {
+          message = 'Deleted $label\u2019s files. The login was not deleted.';
+        }
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Deleted $label.$suffix')),
+          SnackBar(content: Text(message)),
         );
       }
     } catch (e) {

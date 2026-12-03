@@ -91,11 +91,16 @@ class AdminUserRow {
 class AdminDeleteUserResult {
   const AdminDeleteUserResult({
     required this.authDeleted,
+    this.identityDeleted = false,
     this.deletedObjects = 0,
     this.authError,
   });
 
   final bool authDeleted;
+
+  /// The login specifically. True with [authDeleted] false means the identity
+  /// went but the database rows did not — the operator has to know which.
+  final bool identityDeleted;
   final int deletedObjects;
   final String? authError;
 }
@@ -653,6 +658,7 @@ class AdminApiService {
     final body = await _decode(response);
     return AdminDeleteUserResult(
       authDeleted: body['authDeleted'] as bool? ?? false,
+      identityDeleted: body['identityDeleted'] as bool? ?? false,
       deletedObjects: body['deletedObjects'] as int? ?? 0,
       authError: body['authError'] as String?,
     );

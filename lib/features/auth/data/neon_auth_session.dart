@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -160,12 +161,12 @@ class NeonAuthSession {
   // ---- Email + password ----------------------------------------------------
 
   Future<AuthResult> signInWithEmail(String email, String password) async {
-    _generation++;
+    final generation = _generation;
     final session = await _post('sign-in', {
       'email': email.trim(),
       'password': password,
     });
-    return AuthResult(user: await _apply(session));
+    return AuthResult(user: await _apply(session, startedAt: generation));
   }
 
   Future<AuthResult> signUpWithEmail(
@@ -173,14 +174,17 @@ class NeonAuthSession {
     String password, {
     String? displayName,
   }) async {
-    _generation++;
+    final generation = _generation;
     final name = displayName?.trim();
     final session = await _post('sign-up', {
       'email': email.trim(),
       'password': password,
       if (name != null && name.isNotEmpty) 'name': name,
     });
-    return AuthResult(user: await _apply(session), isNewUser: true);
+    return AuthResult(
+      user: await _apply(session, startedAt: generation),
+      isNewUser: true,
+    );
   }
 
   Future<void> sendPasswordReset(String email, {String? redirect}) async {
@@ -203,20 +207,19 @@ class NeonAuthSession {
   /// Split out so the web path can navigate the whole page away — there is no
   /// callback to await there, because completion happens on the next load.
   Future<String> googleAuthorizeUrl(String redirect) async {
-    // A one-time value this device mints, stores, and requires back.
+    // PKCE. The verifier stays on this device; only its SHA-256 goes to the
+    // Worker, which binds the code it later mints to that hash.
     //
-    // Without it the callback protocol trusts any valid session token that
-    // turns up in the fragment, so anyone holding their own session could
-    // send a victim a link that signs the victim into *the sender's*
-    // account -- their notes then sync into someone else's library. The
-    // token proves a session exists; this proves the session is the one this
-    // browser asked for.
-    final state = _mintState();
-    await _prefs.setString(_stateKey, state);
+    // A plain nonce was not enough: it stopped a crafted callback URL, but
+    // the fragment still carried a reusable session token, so anyone who saw
+    // the URL could replay it against /auth/refresh and get the session. Now
+    // the fragment carries a code that is worthless without the verifier.
+    final verifier = _mintVerifier();
+    await _prefs.setString(_stateKey, verifier);
 
     final body = await _post('google/start', {
       'redirect': redirect,
-      'state': state,
+      'challenge': _challengeFor(verifier),
     });
     final url = body['url'] as String?;
     if (url == null || url.isEmpty) {
@@ -225,14 +228,18 @@ class NeonAuthSession {
     return url;
   }
 
-  /// Preferences key holding the pending OAuth nonce, per session instance.
-  String get _stateKey => '${persistKey}_oauth_state';
+  /// Preferences key holding the pending PKCE verifier, per session instance.
+  String get _stateKey => '${persistKey}_oauth_verifier';
 
-  static String _mintState() {
+  static String _mintVerifier() {
     final random = Random.secure();
-    final bytes = List<int>.generate(24, (_) => random.nextInt(256));
+    final bytes = List<int>.generate(32, (_) => random.nextInt(256));
     return base64Url.encode(bytes).replaceAll('=', '');
   }
+
+  static String _challengeFor(String verifier) =>
+      base64Url.encode(sha256.convert(utf8.encode(verifier)).bytes)
+          .replaceAll('=', '');
 
   Future<AuthResult?> signInWithGoogle({
     required String redirect,
@@ -274,35 +281,37 @@ class NeonAuthSession {
         'no_session' => 'Google sign-in did not complete. Try again.',
         'no_token' =>
           'Signed in with Google, but the session could not be used. Try again.',
+        'exchange_unavailable' =>
+          'Google sign-in is not configured on the server '
+              '(AUTH_CODE_SECRET is missing).',
         _ => 'Google sign-in failed ($error).',
       });
     }
 
-    final sessionToken = params['session_token'];
-    if (sessionToken == null || sessionToken.isEmpty) return null;
+    final code = params['code'];
+    if (code == null || code.isEmpty) return null;
 
-    // Consume the nonce whatever happens next, so a replayed URL cannot be
-    // used twice even if the refresh below fails.
-    final expected = _prefs.getString(_stateKey);
+    // Consumed whatever happens next, so a replayed URL cannot be used twice
+    // even if the exchange below fails.
+    final verifier = _prefs.getString(_stateKey);
     await _prefs.remove(_stateKey);
-    if (expected == null || params['if_state'] != expected) {
+    if (verifier == null || verifier.isEmpty) {
       throw const AuthFailure(
         'That sign-in link did not come from this device. Start sign-in '
         'again from the app.',
       );
     }
 
-    // The fragment carries a token that is already minted, but it may have
-    // been sitting in a restored browser tab for a while — so take the user
-    // record from a fresh refresh rather than trusting the URL for identity.
-    //
-    // Kept local until that refresh succeeds. Assigning it first meant a
-    // failed callback for account B left B's session token sitting beside
-    // A's cached JWT and user, and the next refresh quietly switched
-    // accounts on a flow that had reported failure.
-    final session = await _post('refresh', {'session_token': sessionToken});
-    _sessionToken = sessionToken;
-    final user = await _apply(session);
+    // The exchange returns the session; nothing is installed until it does.
+    // Assigning first meant a failed callback for account B left B's session
+    // token beside A's cached JWT and user, and the next refresh quietly
+    // switched accounts on a flow that had reported failure.
+    final generation = _generation;
+    final session = await _post('exchange', {
+      'code': code,
+      'verifier': verifier,
+    });
+    final user = await _apply(session, startedAt: generation);
     return AuthResult(user: user, isNewUser: _createdRecently(session));
   }
 
@@ -331,11 +340,16 @@ class NeonAuthSession {
 
     try {
       final session = await _post('refresh', {'session_token': sessionToken});
-      if (generation != _generation) return _accessToken;
-      await _apply(session);
+      // Null, not _accessToken: by now that field holds the *replacement*
+      // account's token, and this caller asked on behalf of the previous one.
+      // NeonStore pins a uid for its lifetime and fetches a token per
+      // operation, so handing back the new account's token would run a query
+      // for one account with another's credentials.
+      if (generation != _generation) return null;
+      await _apply(session, startedAt: generation);
       return _accessToken;
     } on AuthFailure catch (e) {
-      if (generation != _generation) return _accessToken;
+      if (generation != _generation) return null;
 
       if (!e.sessionRejected) {
         // A dropped connection is not a logout. Keep the session: the caller
@@ -434,27 +448,50 @@ class NeonAuthSession {
         a.photoUrl == b.photoUrl;
   }
 
-  Future<AppUser> _apply(Map<String, dynamic> session) async {
-    final previous = _user;
+  /// Installs a session response.
+  ///
+  /// Everything is parsed and checked *before* any field is written. The
+  /// first version assigned as it went, so a response that was fine until its
+  /// malformed `user` left the previous account holding the new account's
+  /// tokens — a half-applied session that nothing afterwards could detect.
+  ///
+  /// [startedAt] is the generation the caller observed before its request.
+  /// If the account has changed since — a sign-out, or another sign-in that
+  /// finished first — the response is discarded rather than reinstating a
+  /// session the user has already left.
+  Future<AppUser> _apply(
+    Map<String, dynamic> session, {
+    int? startedAt,
+  }) async {
+    if (startedAt != null && startedAt != _generation) {
+      throw const AuthFailure('That sign-in was superseded.');
+    }
+
     final access = session['access_token'] as String?;
-    final sessionToken = session['session_token'] as String?;
     if (access == null || access.isEmpty) {
       throw const AuthFailure('Sign-in did not return a session.');
     }
-    _accessToken = access;
-    _sessionToken = sessionToken ?? _sessionToken;
-
-    final expiresAt = (session['expires_at'] as num?)?.toInt();
-    _expiresAt = expiresAt != null
-        ? DateTime.fromMillisecondsSinceEpoch(expiresAt * 1000)
-        : DateTime.now().add(const Duration(minutes: 5));
 
     final raw = session['user'];
-    if (raw is Map) _user = _toUser(raw.cast<String, dynamic>());
-    final user = _user;
+    final user = raw is Map ? _toUser(raw.cast<String, dynamic>()) : null;
     if (user == null || user.uid.isEmpty) {
       throw const AuthFailure('Sign-in did not return an account.');
     }
+
+    final expiresAt = (session['expires_at'] as num?)?.toInt();
+    final expires = expiresAt != null
+        ? DateTime.fromMillisecondsSinceEpoch(expiresAt * 1000)
+        : DateTime.now().add(const Duration(minutes: 5));
+
+    // ---- commit ----
+    final previous = _user;
+    _accessToken = access;
+    _sessionToken = (session['session_token'] as String?) ?? _sessionToken;
+    _expiresAt = expires;
+    _user = user;
+    // A new account is now installed, so anything still in flight for the old
+    // one is stale from here on.
+    if (!_sameAccount(previous, user)) _generation++;
 
     if (_persist) await _save();
     // Only announce an *account* change. Every refresh builds a fresh AppUser

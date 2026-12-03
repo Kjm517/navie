@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { isAllowedRedirect, looksLikeJwt } from './neon-auth-proxy';
+import {
+  isAllowedRedirect,
+  looksLikeJwt,
+  mintCode,
+  sha256Base64Url,
+  verifyCode,
+} from './neon-auth-proxy';
 
 const env = (list: string) => ({
   NEON_AUTH_BASE_URL: 'https://x.neonauth.example/db/auth',
@@ -93,5 +99,62 @@ describe('looksLikeJwt', () => {
     expect(looksLikeJwt('')).toBe(false);
     expect(looksLikeJwt(null)).toBe(false);
     expect(looksLikeJwt(undefined)).toBe(false);
+  });
+});
+
+/**
+ * The callback used to carry a reusable `session_token` in the URL fragment:
+ * anyone who saw the URL could replay it against /auth/refresh. It now carries
+ * a code bound to a PKCE challenge, worthless without the verifier.
+ */
+describe('one-time OAuth codes', () => {
+  const secret = 'test-secret-value';
+  const verifier = 'v_abcdefghijklmnopqrstuvwxyz0123456789';
+
+  it('round-trips the session token and challenge', async () => {
+    const challenge = await sha256Base64Url(verifier);
+    const code = await mintCode(secret, 'sess_123', challenge);
+    const claims = await verifyCode(secret, code);
+
+    expect(claims?.st).toBe('sess_123');
+    expect(claims?.ch).toBe(challenge);
+    expect(claims?.exp).toBeGreaterThan(Math.floor(Date.now() / 1000));
+  });
+
+  it('rejects a code signed with a different secret', async () => {
+    const code = await mintCode(secret, 'sess_123', 'ch');
+    expect(await verifyCode('another-secret', code)).toBeNull();
+  });
+
+  it('rejects a tampered payload', async () => {
+    const code = await mintCode(secret, 'sess_123', 'ch');
+    const [payload, sig] = code.split('.');
+    const forged = `${payload.slice(0, -2)}XX.${sig}`;
+    expect(await verifyCode(secret, forged)).toBeNull();
+  });
+
+  it('rejects a malformed code', async () => {
+    expect(await verifyCode(secret, 'nodot')).toBeNull();
+    expect(await verifyCode(secret, '')).toBeNull();
+    expect(await verifyCode(secret, '.sig')).toBeNull();
+  });
+
+  it('binds the code to one verifier', async () => {
+    // The whole point: holding the code is not enough.
+    const challenge = await sha256Base64Url(verifier);
+    const claims = await verifyCode(
+      secret,
+      await mintCode(secret, 'sess_123', challenge),
+    );
+    expect(await sha256Base64Url('a-different-verifier')).not.toBe(claims?.ch);
+    expect(await sha256Base64Url(verifier)).toBe(claims?.ch);
+  });
+
+  it('expires', async () => {
+    const code = await mintCode(secret, 'sess_123', 'ch');
+    const claims = await verifyCode(secret, code);
+    // Two minutes, not two hours: long enough for a redirect, short enough
+    // that an intercepted code is of little use.
+    expect(claims!.exp - Math.floor(Date.now() / 1000)).toBeLessThanOrEqual(120);
   });
 });

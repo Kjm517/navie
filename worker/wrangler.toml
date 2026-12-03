@@ -33,11 +33,13 @@ NEON_BRANCH_ID = ""
 # prefix: notably://auth, https://notably.app, http://localhost. Matched on
 # parsed scheme/host/port/path, never as a string prefix -- a prefix match
 # accepts http://localhost:pw@attacker.example/ and notably.app.attacker.example.
-# An entry with no port accepts any port, which is what makes a moving dev
-# server workable. /auth/google/finish hands tokens back in the URL fragment,
+# An entry with no port accepts any port; the default below names 5000
+# explicitly instead, matching the fixed-port Chrome launch config, because
+# "any localhost port" is wider than any real setup needs.
+# /auth/google/finish hands tokens back in the URL fragment,
 # so this list is what stops this Worker being a token-exfiltration endpoint.
 # An empty value denies every OAuth sign-in.
-AUTH_REDIRECT_ALLOWLIST = "notably://auth,http://localhost"
+AUTH_REDIRECT_ALLOWLIST = "notably://auth,http://localhost:5000"
 
 # ---------------------------------------------------------------------------
 # Secrets — set with `wrangler secret put <NAME>`, never listed here.
@@ -51,6 +53,11 @@ AUTH_REDIRECT_ALLOWLIST = "notably://auth,http://localhost"
 # public.purge_user_data. Bypasses RLS by ownership — the one credential here
 # that can read every account's rows:
 #   wrangler secret put NEON_DATABASE_URL
+#
+# Signs the one-time OAuth codes that /auth/google/finish mints and
+# /auth/exchange redeems. Without it the Google flow is refused outright,
+# deliberately: the alternative is putting a reusable session token in a URL.
+#   wrangler secret put AUTH_CODE_SECRET
 #
 # PayMongo (GCash / Maya) — set before enabling wallet checkout:
 #   wrangler secret put PAYMONGO_SECRET_KEY
