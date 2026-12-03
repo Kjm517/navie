@@ -166,9 +166,13 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
       builder: (ctx) => AlertDialog(
         title: Text('Delete $label?'),
         content: const Text(
-          'Removes their files from R2 and drops them from this list. '
-          'If NEON_API_KEY is set on the worker, their Auth login is '
-          'deleted too. This cannot be undone.',
+          // "Attempted", not "deleted": it needs NEON_API_KEY,
+          // NEON_PROJECT_ID and NEON_BRANCH_ID all set, and naming only the
+          // first promised an outcome the Worker could not deliver.
+          'Removes their files from R2 and their notes from the database, '
+          'and attempts to delete their login (the Worker needs '
+          'NEON_API_KEY, NEON_PROJECT_ID and NEON_BRANCH_ID). You will be '
+          'told if any part does not finish. This cannot be undone.',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
