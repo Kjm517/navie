@@ -22,6 +22,8 @@ import {
   listSubscriptions,
   listTeam,
   listUsers,
+  markPendingPurge,
+  clearPendingPurge,
   removeTeamMember,
   setSubscription,
   updateBugStatus,
@@ -35,16 +37,16 @@ import {
 } from './admin-store';
 import {
   deleteAdmin,
-  deleteAuthUserViaRpc,
+  deleteAuthUserAndData,
   listAdmins,
   upsertAdmin,
 } from './admins-db';
+import { deleteAdminAsOwner } from './neon-sql';
 import {
-  createSupabaseUser,
-  deleteSupabaseUser,
+  createNeonUser,
   searchAuthUsers,
-  updateSupabaseUserMetadata,
-} from './supabase-admin';
+  updateNeonUserProfile,
+} from './neon-auth-admin';
 import {
   deleteVoucherAdmin,
   listVouchersAdmin,
@@ -54,11 +56,16 @@ import {
 
 export interface AdminEnv {
   BUCKET: R2Bucket;
-  SUPABASE_URL: string;
-  SUPABASE_ANON_KEY?: string;
-  SUPABASE_JWT_SECRET?: string;
-  /** Service role — create Auth users from Team. Never ship to the app. */
-  SUPABASE_SERVICE_ROLE_KEY?: string;
+  /** Managed Better Auth base URL — token verification and staff sign-up. */
+  NEON_AUTH_BASE_URL: string;
+  /** Data API root — `public.admins` reads and writes as the caller. */
+  NEON_DATA_API_URL?: string;
+  /** Owner connection string. Secret. Reads `neon_auth`, purges user rows. */
+  NEON_DATABASE_URL?: string;
+  /** Control-plane ids + key — create and delete identities. Secret. */
+  NEON_PROJECT_ID?: string;
+  NEON_BRANCH_ID?: string;
+  NEON_API_KEY?: string;
   ADMIN_UIDS?: string;
 }
 
@@ -153,18 +160,11 @@ export async function handleAdmin(
         );
         if (body.displayName !== undefined) {
           try {
-            await updateSupabaseUserMetadata(
-              {
-                SUPABASE_URL: env.SUPABASE_URL,
-                SUPABASE_SERVICE_ROLE_KEY: env.SUPABASE_SERVICE_ROLE_KEY,
-                SUPABASE_JWT_SECRET: env.SUPABASE_JWT_SECRET,
-                SUPABASE_ANON_KEY: env.SUPABASE_ANON_KEY,
-              },
-              uid,
-              { displayName: body.displayName },
-            );
+            await updateNeonUserProfile(env, uid, {
+              displayName: body.displayName,
+            });
           } catch {
-            // Profile in R2 still saved; Auth metadata is best-effort.
+            // Profile in R2 still saved; the identity record is best-effort.
           }
         }
       }
@@ -201,39 +201,34 @@ export async function handleAdmin(
       return json({ error: 'You cannot delete your own account from here.' }, 400);
     }
 
+    // Durable before anything is deleted: from here until both halves are
+    // confirmed, the account stays findable in the console even if this
+    // request dies, its response is lost, or the operator closes the tab.
+    await markPendingPurge(env.BUCKET, uid, actor);
+
     const result = await deleteUserData(env.BUCKET, uid, actor);
-    let authDeleted = false;
-    let authError: string | undefined;
 
-    const rpc = await deleteAuthUserViaRpc(env, uid, actor.accessToken);
-    if (rpc.deleted) {
-      authDeleted = true;
-    } else if (!rpc.missing && rpc.error) {
-      authError = rpc.error;
-    }
-
-    if (!authDeleted) {
-      const gotrue = await deleteSupabaseUser(
-        {
-          SUPABASE_URL: env.SUPABASE_URL,
-          SUPABASE_SERVICE_ROLE_KEY: env.SUPABASE_SERVICE_ROLE_KEY,
-          SUPABASE_JWT_SECRET: env.SUPABASE_JWT_SECRET,
-          SUPABASE_ANON_KEY: env.SUPABASE_ANON_KEY,
-        },
-        uid,
-      );
-      authDeleted = gotrue.deleted;
-      if (!authDeleted && gotrue.error) authError = gotrue.error;
-      else if (!authDeleted && rpc.missing && !authError) {
-        authError =
-          'Run supabase/admin_delete_user.sql in the SQL Editor so Auth logins can be deleted.';
-      }
-    }
+    // One call now, where Supabase needed two attempts (RPC, then GoTrue) to
+    // cover whichever of the two had been set up. Identity and rows both live
+    // behind credentials this Worker holds, so there is no fallback to pick.
+    const identity = await deleteAuthUserAndData(env, uid);
+    // `deleted` reports the IDENTITY only. When the identity goes but the row
+    // purge fails, `deleteAuthUserAndData` returns deleted:true *with* an
+    // error, and reporting that as a clean success left an account that
+    // cannot sign in while its notes sit in Postgres, invisible and
+    // unattributed. Incomplete until both halves land.
+    const authDeleted = identity.deleted;
+    const authError = identity.error;
+    if (authDeleted) await clearPendingPurge(env.BUCKET, uid);
 
     return json({
-      ok: true,
+      // Not unconditionally true: a half-done deletion is not a success, and
+      // reporting one let the console say "Deleted" for an account whose rows
+      // are still in Postgres.
+      ok: authDeleted,
       deletedObjects: result.deletedObjects,
       authDeleted,
+      identityDeleted: identity.identityDeleted,
       authError: authDeleted ? null : authError ?? null,
     });
   }
@@ -457,11 +452,11 @@ export async function handleAdmin(
 
   if (path === '/admin/team/create' && method === 'POST') {
     const actor = await requireAdmin(request, env);
-    if (!env.SUPABASE_JWT_SECRET?.trim() && !env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+    if (!env.NEON_AUTH_BASE_URL?.trim()) {
       return json(
         {
           error:
-            'Set SUPABASE_SERVICE_ROLE_KEY on the worker to create admin accounts.',
+            'Set NEON_AUTH_BASE_URL on the worker to create admin accounts.',
         },
         503,
       );
@@ -476,19 +471,11 @@ export async function handleAdmin(
       return json({ error: 'email and password are required.' }, 400);
     }
     try {
-      const created = await createSupabaseUser(
-        {
-          SUPABASE_URL: env.SUPABASE_URL,
-          SUPABASE_SERVICE_ROLE_KEY: env.SUPABASE_SERVICE_ROLE_KEY,
-          SUPABASE_JWT_SECRET: env.SUPABASE_JWT_SECRET,
-          SUPABASE_ANON_KEY: env.SUPABASE_ANON_KEY,
-        },
-        {
-          email: body.email,
-          password: body.password,
-          name: body.name,
-        },
-      );
+      const created = await createNeonUser(env, {
+        email: body.email,
+        password: body.password,
+        name: body.name,
+      });
       const row = await upsertAdmin(
         env,
         {
@@ -574,21 +561,48 @@ export async function handleAdmin(
       return json({ error: 'You cannot remove your own admin access.' }, 400);
     }
 
-    // Prefer public.admins; if that misses (legacy R2 team, or RLS returned
-    // zero rows), fall through to R2. Returning 404 on the first miss left
-    // listed members undeletable when the list came from R2 / ADMIN_UIDS.
+    // The Data API acts as the caller, so RLS decides what it may delete, and
+    // RLS answers "not allowed" with zero rows rather than an error. A
+    // bootstrap (ADMIN_UIDS) or legacy R2 admin passes requireAdmin above but
+    // may not be allowed by RLS -- and a zero-row result used to read as "not
+    // in Postgres" while the grant stayed in force. So a miss is confirmed,
+    // and finished, as owner: the same trust purge_user_data already runs
+    // under, behind the same requireAdmin check. Supabase used its
+    // service-role key for this; NEON_DATABASE_URL is the equivalent.
     let removedFromDb = false;
     try {
       removedFromDb = await deleteAdmin(env, uid, actor.accessToken);
-      if (!removedFromDb && env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
-        removedFromDb = await deleteAdmin(env, uid);
-      }
     } catch {
-      // Postgres unreachable or misconfigured — try R2 below.
+      // Postgres unreachable through the Data API -- the owner path decides.
     }
-    let removedFromR2 = false;
+    let dbConfirmedAbsent = removedFromDb;
+    let dbError: string | null = null;
     if (!removedFromDb) {
-      removedFromR2 = await removeTeamMember(env.BUCKET, uid, actor);
+      try {
+        removedFromDb = await deleteAdminAsOwner(env.NEON_DATABASE_URL, uid);
+        dbConfirmedAbsent = true;
+      } catch (e) {
+        dbError = e instanceof Error ? e.message : String(e);
+      }
+    }
+
+    // Both stores, always: a member can be in each, and stopping at the first
+    // hit left a grant behind in the other.
+    const removedFromR2 = await removeTeamMember(env.BUCKET, uid, actor);
+
+    if (!dbConfirmedAbsent) {
+      // Not a 404 and not a success: whether the Postgres grant still exists
+      // is unknown, and reporting either answer would be a guess.
+      return json(
+        {
+          ok: false,
+          removedFromR2,
+          error:
+            `Could not confirm this member's Postgres admin grant is gone: ${dbError}. ` +
+            'They may still have admin access. Check NEON_DATABASE_URL and try again.',
+        },
+        502,
+      );
     }
     if (!removedFromDb && !removedFromR2) {
       if (parseAdminUids(env.ADMIN_UIDS).has(uid)) {

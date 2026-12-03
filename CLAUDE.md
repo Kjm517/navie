@@ -6,19 +6,27 @@ Cross-platform (Android/iOS/web) note-taking app built with **Flutter**, replica
 - **Flutter** (Material 3), **Riverpod** for state, **go_router** for navigation.
 - **drift** (SQLite) for local persistence; binary assets on disk via `path_provider`.
 - **perfect_freehand** for pressure-variable ink geometry, rendered via `CustomPainter`.
-- Planned: `pdfx` (PDF), `google_mlkit_digital_ink_recognition` (OCR search), Neon (Postgres) sync behind a thin REST API.
-- Cloud: Firestore for notes, **Cloudflare R2 behind a Worker** (`worker/`) for binaries.
+- Planned: `google_mlkit_digital_ink_recognition` (OCR search).
+- Cloud: **Neon Postgres** for notes, via its **Data API** (PostgREST-compatible) with
+  RLS on `auth.user_id()`; **Cloudflare R2 behind a Worker** (`worker/`) for binaries.
+  Schema lives in `neon/schema.sql`.
+- Auth: **Neon Managed Better Auth**, reached through the Worker's `/auth/*` proxy —
+  the Worker holds the opaque session cookie and hands the app a bearer JWT. The app
+  has no auth SDK; see `docs/neon-migration.md` for why.
+- History: Firestore → Supabase → Neon. Comments across `worker/src/` and the tests
+  explain decisions by reference to what broke before; they are deliberate, not stale.
 
 ## Commands
 - Run (Chrome, loads `.env`): `./scripts/run-chrome.sh` or `./scripts/run-chrome.ps1`
 - Run: `flutter run -d <device>` (Android device/emulator recommended for stylus).
 - Analyze: `flutter analyze`
-- Tests: `flutter test test/core_logic_test.dart test/widget_test.dart test/editor_top_bar_test.dart test/billing_ladder_test.dart test/billing_pricing_test.dart test/entitlement_logic_test.dart test/paymongo_model_test.dart test/billing_ui_test.dart`
+- Tests: `flutter test test/core_logic_test.dart test/widget_test.dart test/editor_top_bar_test.dart test/neon_store_test.dart test/admin_session_test.dart test/billing_ladder_test.dart test/billing_pricing_test.dart test/entitlement_logic_test.dart test/paymongo_model_test.dart test/billing_ui_test.dart`
 - Worker tests: `cd worker && npm test` (vitest; billing grant/entitlement logic)
   - `test/pdf_page_text_test.dart` is excluded: pdfrx's native engine never
     loads under `flutter test`, so those four tests time out at 30s.
   - Note: DB-backed widget tests are NOT run under `flutter test` — `sqlite3_flutter_libs` (native) isn't available there and unsettled spinners hang `pumpAndSettle`. Keep tests either pure-Dart or DB-injected.
 - Web: use the Chrome script above so `--dart-define-from-file=.dart_defines.json` is always passed. `sqlite3.wasm` + `drift_worker.js` live in `web/`.
+- Worker typecheck: `cd worker && npx tsc --noEmit` (run after touching `worker/src/`).
 
 ## Architecture (feature-first)
 ```

@@ -24,6 +24,13 @@
 	<string>????</string>
 	<key>CFBundleURLTypes</key>
 	<array>
+		<!--
+			PayMongo checkout return (io.supabase.notably://billing-callback/),
+			read by app_links in app.dart. Supabase-era naming with nothing
+			Supabase behind it: the scheme is hardcoded in worker/src/billing.ts
+			as APP_DEEP_LINK, so renaming it means redeploying the Worker before
+			any shipped build can return from a checkout. Left as-is on purpose.
+		-->
 		<dict>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
@@ -32,6 +39,21 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>io.supabase.notably</string>
+			</array>
+		</dict>
+		<!--
+			Google OAuth return (notably://auth/callback). Keep in step with
+			kNativeOAuthRedirect in lib/app/neon_bootstrap.dart and the Worker's
+			AUTH_REDIRECT_ALLOWLIST.
+		-->
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>app.notably.auth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>notably</string>
 			</array>
 		</dict>
 	</array>

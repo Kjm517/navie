@@ -163,9 +163,8 @@ export async function staffRoleForUid(
   env: {
     ADMIN_UIDS?: string;
     BUCKET: R2Bucket;
-    SUPABASE_URL?: string;
-    SUPABASE_ANON_KEY?: string;
-    SUPABASE_SERVICE_ROLE_KEY?: string;
+    NEON_DATA_API_URL?: string;
+    NEON_DATABASE_URL?: string;
   },
   userAccessToken?: string,
 ): Promise<StaffRole | null> {
@@ -173,14 +172,13 @@ export async function staffRoleForUid(
   if (parseAdminUids(env.ADMIN_UIDS).has(uid)) return 'admin';
 
   let lookupFailure: string | undefined;
-  if (env.SUPABASE_URL) {
+  if (env.NEON_DATA_API_URL || env.NEON_DATABASE_URL) {
     const { getAdminRole } = await import('./admins-db');
     try {
       const role = await getAdminRole(
         {
-          SUPABASE_URL: env.SUPABASE_URL,
-          SUPABASE_ANON_KEY: env.SUPABASE_ANON_KEY,
-          SUPABASE_SERVICE_ROLE_KEY: env.SUPABASE_SERVICE_ROLE_KEY,
+          NEON_DATA_API_URL: env.NEON_DATA_API_URL,
+          NEON_DATABASE_URL: env.NEON_DATABASE_URL,
         },
         uid,
         userAccessToken,
@@ -193,7 +191,7 @@ export async function staffRoleForUid(
   }
 
   // Legacy R2 team list (pre-admins-table). Still authoritative if it grants
-  // access, so a broken Supabase lookup cannot lock out an existing admin.
+  // access, so a broken Postgres lookup cannot lock out an existing admin.
   const team = await readJson<TeamStore>(env.BUCKET, TEAM_KEY, { members: [] });
   const member = team.members.find((m) => m.uid === uid);
   if (member?.role === 'admin' || member?.role === 'viewer') return member.role;
@@ -209,9 +207,8 @@ export async function isAdminUid(
   env: {
     ADMIN_UIDS?: string;
     BUCKET: R2Bucket;
-    SUPABASE_URL?: string;
-    SUPABASE_ANON_KEY?: string;
-    SUPABASE_SERVICE_ROLE_KEY?: string;
+    NEON_DATA_API_URL?: string;
+    NEON_DATABASE_URL?: string;
   },
   userAccessToken?: string,
 ): Promise<boolean> {
@@ -223,9 +220,8 @@ export async function isStaffUid(
   env: {
     ADMIN_UIDS?: string;
     BUCKET: R2Bucket;
-    SUPABASE_URL?: string;
-    SUPABASE_ANON_KEY?: string;
-    SUPABASE_SERVICE_ROLE_KEY?: string;
+    NEON_DATA_API_URL?: string;
+    NEON_DATABASE_URL?: string;
   },
   userAccessToken?: string,
 ): Promise<boolean> {

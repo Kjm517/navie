@@ -58,6 +58,12 @@ export interface AdminUserRow {
   isPremium: boolean;
   plan: BillingPlan | null;
   premiumExpiresAt: string | null;
+  /**
+   * The account's deletion started and its Postgres rows have not been
+   * confirmed gone. Set from a durable R2 marker, so it survives a lost
+   * response, a closed console and a Worker restart.
+   */
+  pendingPurge?: boolean;
 }
 
 export interface AdminSubscriptionRow {
@@ -249,6 +255,30 @@ export async function listUsers(
       }
     }
   }
+  // Accounts whose deletion has not finished. By now they are in no other
+  // source -- the R2 index entry and the identity are both gone -- so without
+  // this the operator could not find them to retry.
+  const byUid = new Map(rows.map((r) => [r.uid, r]));
+  for (const pending of await listPendingPurges(bucket)) {
+    const existing = byUid.get(pending.uid);
+    if (existing) {
+      existing.pendingPurge = true;
+      continue;
+    }
+    rows.push({
+      uid: pending.uid,
+      email: pending.email,
+      displayName: pending.displayName,
+      lastSeenAt: undefined,
+      storageBytes: 0,
+      fileCount: 0,
+      isPremium: false,
+      plan: null,
+      premiumExpiresAt: null,
+      pendingPurge: true,
+    });
+  }
+
   if (!q) return rows;
   return rows.filter(
     (r) =>
@@ -414,6 +444,77 @@ export async function updateUserProfile(
 }
 
 /** Delete all R2 objects under users/{uid}/ and drop the index entry. */
+const PENDING_PURGE_PREFIX = 'config/pending-purges/';
+
+export interface PendingPurge {
+  uid: string;
+  email?: string;
+  displayName?: string;
+  since: string;
+  actorUid: string;
+}
+
+const pendingPurgeKey = (uid: string) =>
+  PENDING_PURGE_PREFIX + encodeURIComponent(uid) + '.json';
+
+/**
+ * Records that [uid]'s deletion has begun, *before* anything is deleted.
+ *
+ * Supabase cascaded identity deletion into the rows in one statement; here
+ * identity and rows are separate calls, and a failure, a timeout or a lost
+ * response between them used to leave personal data behind with no record
+ * anywhere that it existed. Written first and cleared only when both halves
+ * are confirmed, this is that record. An existing marker keeps its original
+ * `since` and contact details, which the first attempt could still read.
+ */
+export async function markPendingPurge(
+  bucket: R2Bucket,
+  uid: string,
+  actor: { uid: string },
+): Promise<void> {
+  const existing = await bucket.get(pendingPurgeKey(uid));
+  if (existing) return;
+  const index = await readJson<UsersIndex>(bucket, USERS_INDEX_KEY, { users: {} });
+  const profile = index.users[uid];
+  const marker: PendingPurge = {
+    uid,
+    email: profile?.email,
+    displayName: profile?.displayName,
+    since: new Date().toISOString(),
+    actorUid: actor.uid,
+  };
+  await bucket.put(pendingPurgeKey(uid), JSON.stringify(marker));
+}
+
+export async function clearPendingPurge(
+  bucket: R2Bucket,
+  uid: string,
+): Promise<void> {
+  await bucket.delete(pendingPurgeKey(uid));
+}
+
+export async function listPendingPurges(
+  bucket: R2Bucket,
+): Promise<PendingPurge[]> {
+  const out: PendingPurge[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix: PENDING_PURGE_PREFIX, cursor, limit: 1000 });
+    for (const obj of page.objects) {
+      const body = await bucket.get(obj.key);
+      if (!body) continue;
+      try {
+        const marker = JSON.parse(await body.text()) as PendingPurge;
+        if (marker.uid) out.push(marker);
+      } catch {
+        // A corrupt marker is skipped, not fatal to the whole user list.
+      }
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return out;
+}
+
 export async function deleteUserData(
   bucket: R2Bucket,
   uid: string,

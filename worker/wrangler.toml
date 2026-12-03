@@ -1,6 +1,8 @@
 name = "notably-files"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
+# Required by @neondatabase/serverless for the owner-level SQL in neon-sql.ts.
+compatibility_flags = ["nodejs_compat"]
 
 # The R2 bucket holding users' source PDFs and images.
 # Create it once with:  wrangler r2 bucket create notably-files
@@ -9,22 +11,66 @@ binding = "BUCKET"
 bucket_name = "notably-files"
 
 [vars]
-# Supabase project root URL only (no /rest/v1).
-SUPABASE_URL = "https://npuurqebnluyvyciljcx.supabase.co"
-# Public anon key (same as app .env SUPABASE_ANON_KEY) — Worker uses it with
-# the caller's access token to read public.admins.
-SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5wdXVycWVibmx1eXZ5Y2lsamN4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc0NTU2NTcsImV4cCI6MjEwMzAzMTY1N30.BOIIQoDoF2VDykJhNHKgjIIDfg6vapnc1FIHbnkWt1E"
+# ---------------------------------------------------------------------------
+# Neon. Read the first two for your branch with:
+#   curl -H "Authorization: Bearer $NEON_API_KEY" \
+#     https://console.neon.tech/api/v2/projects/$PROJECT_ID/branches/$BRANCH_ID/auth
+# ---------------------------------------------------------------------------
 
-# PayMongo (GCash / Maya) — set secrets before enabling wallet checkout:
+# Managed Better Auth base URL. Verifies every caller token via
+# <base>/.well-known/jwks.json, and creates staff accounts via <base>/sign-up/email.
+NEON_AUTH_BASE_URL = ""
+
+# Data API root (PostgREST-compatible). Used with the caller's own JWT to read
+# and write public.admins under RLS.
+NEON_DATA_API_URL = ""
+
+# Control-plane ids. Not secrets on their own — the API key below is.
+NEON_PROJECT_ID = ""
+NEON_BRANCH_ID = ""
+
+# Allowed OAuth redirect ORIGINS, comma-separated, optionally with a path
+# prefix: notably://auth, https://notably.app, http://localhost. Matched on
+# parsed scheme/host/port/path, never as a string prefix -- a prefix match
+# accepts http://localhost:pw@attacker.example/ and notably.app.attacker.example.
+# An entry with no port accepts any port; the default below names 5000
+# explicitly instead, matching the fixed-port Chrome launch config, because
+# "any localhost port" is wider than any real setup needs.
+# /auth/google/finish hands tokens back in the URL fragment,
+# so this list is what stops this Worker being a token-exfiltration endpoint.
+# An empty value denies every OAuth sign-in.
+AUTH_REDIRECT_ALLOWLIST = "notably://auth,http://localhost:5000"
+
+# ---------------------------------------------------------------------------
+# Secrets — set with `wrangler secret put <NAME>`, never listed here.
+# ---------------------------------------------------------------------------
+#
+# Neon control-plane API key. Creates and deletes identities. This can manage
+# the WHOLE project, not just users, so it never leaves the Worker:
+#   wrangler secret put NEON_API_KEY
+#
+# Owner Postgres connection string. Reads neon_auth (identity search) and runs
+# public.purge_user_data. Bypasses RLS by ownership — the one credential here
+# that can read every account's rows:
+#   wrangler secret put NEON_DATABASE_URL
+#
+# Pending OAuth codes live in the R2 bucket above, under auth/codes/, and are
+# deleted when redeemed — so there is no signing secret to configure. The
+# callback URL carries only an opaque id; the record is named by a hash of it
+# and encrypted under a key derived from it, so the bucket alone reveals
+# nothing. Codes from abandoned sign-ins are swept by a lifecycle rule (R2's
+# smallest unit is a day; a code is only redeemable for two minutes anyway):
+#   npx wrangler r2 bucket lifecycle add notably-files auth-codes auth/codes/ --expire-days 1
+#
+# PayMongo (GCash / Maya) — set before enabling wallet checkout:
 #   wrangler secret put PAYMONGO_SECRET_KEY
 #   wrangler secret put PAYMONGO_WEBHOOK_SECRET
 # Webhook URL: https://<your-worker>/billing/webhook
 #
-# Auth — optional legacy JWT secret (HS256). New projects often use ES256 JWKS:
-#   wrangler secret put SUPABASE_JWT_SECRET
+# Bootstrap super-admins by user id, comma-separated. Prefer public.admins;
+# this is only for granting yourself the first seat:
+#   wrangler secret put ADMIN_UIDS
 #
-# Create admin Auth users from Team (Project Settings → API → service_role):
-#   wrangler secret put SUPABASE_SERVICE_ROLE_KEY
 # Then open the app on web → Settings → Admin console (or /admin/overview).
 
 # ---------------------------------------------------------------------------

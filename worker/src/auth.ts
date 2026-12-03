@@ -1,13 +1,14 @@
-/** Extracts and verifies a Supabase access token, returning the user's uid. */
+/** Extracts and verifies a Neon Auth access token, returning the user's uid. */
 
 export interface AuthEnv {
-  /** e.g. https://xxxx.supabase.co — used for issuer + JWKS. */
-  SUPABASE_URL: string;
   /**
-   * Legacy HS256 JWT secret (Project Settings → API → JWT Secret).
-   * Optional when the project uses asymmetric signing keys (ES256/RS256).
+   * Managed Better Auth base URL, e.g.
+   * https://ep-example.neonauth.us-east-1.aws.neon.tech/neondb/auth
+   *
+   * Read the real value for a branch from
+   * GET /projects/{project_id}/branches/{branch_id}/auth on the Neon API.
    */
-  SUPABASE_JWT_SECRET?: string;
+  NEON_AUTH_BASE_URL: string;
 }
 
 export interface AuthUser {
@@ -24,7 +25,7 @@ export async function requireUid(
   return user.uid;
 }
 
-/** Verified Supabase user with optional profile fields from the token. */
+/** Verified Neon Auth user with optional profile fields from the token. */
 export async function requireUser(
   request: Request,
   env: AuthEnv,
@@ -32,30 +33,46 @@ export async function requireUser(
   const header = request.headers.get('Authorization') ?? '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : '';
   if (!token) throw new Error('Missing Authorization header.');
-  return verifySupabaseToken(token, env);
+  return verifyNeonToken(token, env);
 }
 
 type JwtHeader = { alg: string; typ?: string; kid?: string };
 type JwtPayload = {
-  aud?: string | string[];
   iss?: string;
   sub?: string;
   exp?: number;
+  iat?: number;
   email?: string;
+  name?: string;
   role?: string;
-  user_metadata?: { full_name?: string; name?: string };
 };
 
+/** Clock skew allowance, so a token minted a second ago is not "not yet valid". */
+const CLOCK_SKEW_SECONDS = 60;
+
 /**
- * Verifies a Supabase access token.
- * Supports legacy HS256 (JWT secret) and modern ES256/RS256 (JWKS).
+ * Verifies a Neon Auth (Managed Better Auth) access token against the
+ * instance's JWKS.
+ *
+ * Deliberately **not** checking `iss` or `aud`: Neon documents the issued
+ * claims as `sub`, `email`, `role`, `exp` and `iat`, and says nothing about
+ * either of those two. Requiring an undocumented claim is how you ship a
+ * Worker that rejects every token the day Neon adds or renames one. What
+ * actually binds a token to our project is the JWKS URL, which comes from our
+ * own config and nowhere else — so a token signed by a different Neon Auth
+ * instance fails the signature check regardless of what it claims.
+ *
+ * `role` IS checked. Neon issues `role: "authenticated"` for a signed-in user
+ * and omits the claim for anonymous tokens from `/token/anonymous`. An
+ * anonymous token must never resolve to a uid here, because a uid is what
+ * scopes an R2 prefix and a billing entitlement.
  */
-export async function verifySupabaseToken(
+export async function verifyNeonToken(
   token: string,
   env: AuthEnv,
 ): Promise<AuthUser> {
-  const baseUrl = normalizeSupabaseUrl(env.SUPABASE_URL);
-  if (!baseUrl) throw new Error('SUPABASE_URL is not configured.');
+  const baseUrl = normalizeAuthBaseUrl(env.NEON_AUTH_BASE_URL);
+  if (!baseUrl) throw new Error('NEON_AUTH_BASE_URL is not configured.');
 
   const [rawHeader, rawPayload, rawSignature] = token.split('.');
   if (!rawHeader || !rawPayload || !rawSignature) {
@@ -65,113 +82,116 @@ export async function verifySupabaseToken(
   const header = JSON.parse(decodeBase64Url(rawHeader)) as JwtHeader;
   const payload = JSON.parse(decodeBase64Url(rawPayload)) as JwtPayload;
 
-  assertClaims(payload, baseUrl);
+  assertClaims(payload);
 
   const data = new TextEncoder().encode(`${rawHeader}.${rawPayload}`);
   const signature = base64UrlToBytes(rawSignature);
 
-  let valid = false;
-  if (header.alg === 'HS256') {
-    valid = await verifyHs256(env.SUPABASE_JWT_SECRET, data, signature);
-  } else if (header.alg === 'ES256' || header.alg === 'RS256') {
-    valid = await verifyAsymmetric(baseUrl, header, data, signature);
-  } else {
-    throw new Error(`Unexpected token algorithm: ${header.alg}`);
-  }
+  const valid = await verifyAgainstJwks(baseUrl, header, data, signature);
   if (!valid) throw new Error('Invalid token signature.');
-
-  const name =
-    payload.user_metadata?.full_name ?? payload.user_metadata?.name;
 
   return {
     uid: payload.sub!,
     email: payload.email,
-    name,
+    name: payload.name,
   };
 }
 
-function normalizeSupabaseUrl(raw: string | undefined): string {
-  return (raw ?? '')
-    .trim()
-    .replace(/\/$/, '')
-    .replace(/\/rest\/v1$/i, '');
+/** Auth base URL without a trailing slash. */
+export function normalizeAuthBaseUrl(raw: string | undefined): string {
+  return (raw ?? '').trim().replace(/\/+$/, '');
 }
 
-function assertClaims(payload: JwtPayload, baseUrl: string): void {
-  const expectedIss = `${baseUrl}/auth/v1`;
-  if (payload.iss !== expectedIss) {
-    throw new Error('Unexpected token issuer.');
-  }
+function assertClaims(payload: JwtPayload): void {
+  if (!payload.sub) throw new Error('Token has no subject.');
 
-  const aud = payload.aud;
-  const audOk = Array.isArray(aud)
-    ? aud.includes('authenticated')
-    : aud === 'authenticated';
-  if (!audOk) throw new Error('Token is for another audience.');
-
-  if (!payload.exp || payload.exp * 1000 < Date.now()) {
+  const now = Math.floor(Date.now() / 1000);
+  if (!payload.exp || payload.exp + CLOCK_SKEW_SECONDS < now) {
     throw new Error('Token expired.');
   }
-  if (!payload.sub) throw new Error('Token has no subject.');
-}
-
-async function verifyHs256(
-  secret: string | undefined,
-  data: Uint8Array,
-  signature: Uint8Array,
-): Promise<boolean> {
-  const keyMaterial = secret?.trim();
-  if (!keyMaterial) {
-    throw new Error(
-      'Token is HS256 but SUPABASE_JWT_SECRET is not configured.',
-    );
+  if (payload.iat && payload.iat - CLOCK_SKEW_SECONDS > now) {
+    throw new Error('Token is not valid yet.');
   }
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(keyMaterial),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['verify'],
-  );
-  return crypto.subtle.verify('HMAC', key, signature, data);
+  if (payload.role !== 'authenticated') {
+    throw new Error('Token is not for a signed-in user.');
+  }
 }
 
-async function verifyAsymmetric(
+// ---- JWKS ------------------------------------------------------------------
+
+type Jwk = JsonWebKey & { kid?: string; alg?: string };
+
+interface JwksCacheEntry {
+  keys: Jwk[];
+  fetchedAt: number;
+}
+
+/**
+ * Cached per Worker isolate. Fetching JWKS on every request would put a second
+ * network round trip in front of every file read.
+ */
+const jwksCache = new Map<string, JwksCacheEntry>();
+const JWKS_TTL_MS = 10 * 60 * 1000;
+
+async function fetchJwks(baseUrl: string, force: boolean): Promise<Jwk[]> {
+  const cached = jwksCache.get(baseUrl);
+  if (
+    !force &&
+    cached &&
+    Date.now() - cached.fetchedAt < JWKS_TTL_MS &&
+    cached.keys.length > 0
+  ) {
+    return cached.keys;
+  }
+
+  // A stale key beats a 401 to the app: signatures stay verifiable across a
+  // brief JWKS outage, and a rotated-out key just fails the check below.
+  // Both failure shapes get the same treatment -- an upstream 5xx and a
+  // connection that never answered are the same event as far as this Worker
+  // is concerned, and only catching the first turned a dropped connection
+  // into "not signed in" for a token that was perfectly valid.
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/.well-known/jwks.json`, {
+      headers: { Accept: 'application/json' },
+    });
+  } catch (e) {
+    if (cached && cached.keys.length > 0) return cached.keys;
+    throw new Error(`Failed to reach JWKS: ${(e as Error).message}`);
+  }
+  if (!res.ok) {
+    if (cached && cached.keys.length > 0) return cached.keys;
+    throw new Error(`Failed to fetch JWKS (${res.status}).`);
+  }
+  const body = (await res.json()) as { keys?: Jwk[] };
+  const keys = body.keys ?? [];
+  if (keys.length === 0) throw new Error('JWKS has no keys.');
+  jwksCache.set(baseUrl, { keys, fetchedAt: Date.now() });
+  return keys;
+}
+
+async function verifyAgainstJwks(
   baseUrl: string,
   header: JwtHeader,
   data: Uint8Array,
   signature: Uint8Array,
 ): Promise<boolean> {
-  const jwksUrl = `${baseUrl}/auth/v1/.well-known/jwks.json`;
-  const res = await fetch(jwksUrl, {
-    headers: { Accept: 'application/json' },
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch JWKS (${res.status}).`);
-  }
-  const jwks = (await res.json()) as {
-    keys?: Array<JsonWebKey & { kid?: string; alg?: string }>;
-  };
-  const keys = jwks.keys ?? [];
-  if (keys.length === 0) {
-    throw new Error(
-      'JWKS has no keys. Use legacy JWT Secret (HS256) or enable signing keys in Supabase.',
-    );
-  }
+  let keys = await fetchJwks(baseUrl, false);
+  let jwk = selectKey(keys, header);
 
-  const jwk =
-    (header.kid ? keys.find((k) => k.kid === header.kid) : undefined) ??
-    keys.find((k) => !k.alg || k.alg === header.alg) ??
-    keys[0];
+  // Unknown `kid` means the instance almost certainly rotated its keys since
+  // this isolate last looked. Refetch once before calling the token invalid.
+  if (!jwk && header.kid) {
+    keys = await fetchJwks(baseUrl, true);
+    jwk = selectKey(keys, header);
+  }
+  if (!jwk) throw new Error('No JWKS key matches this token.');
 
+  const key = await importVerifyKey(jwk, header.alg);
+  if (header.alg === 'EdDSA') {
+    return crypto.subtle.verify('Ed25519', key, signature, data);
+  }
   if (header.alg === 'ES256') {
-    const key = await crypto.subtle.importKey(
-      'jwk',
-      jwk,
-      { name: 'ECDSA', namedCurve: 'P-256' },
-      false,
-      ['verify'],
-    );
     return crypto.subtle.verify(
       { name: 'ECDSA', hash: 'SHA-256' },
       key,
@@ -179,17 +199,55 @@ async function verifyAsymmetric(
       data,
     );
   }
-
-  // RS256
-  const key = await crypto.subtle.importKey(
-    'jwk',
-    jwk,
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false,
-    ['verify'],
-  );
   return crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, signature, data);
 }
+
+function selectKey(keys: Jwk[], header: JwtHeader): Jwk | undefined {
+  if (header.kid) {
+    const byKid = keys.find((k) => k.kid === header.kid);
+    if (byKid) return byKid;
+    // With a kid present and unmatched, do not silently fall back to another
+    // key — that is how a rotated-out key quietly keeps validating.
+    return undefined;
+  }
+  return keys.find((k) => !k.alg || k.alg === header.alg) ?? keys[0];
+}
+
+function importVerifyKey(jwk: Jwk, alg: string): Promise<CryptoKey> {
+  switch (alg) {
+    case 'EdDSA':
+      // Neon documents EdDSA for Managed Better Auth. Workers expose it as
+      // Ed25519; the JWK is OKP/Ed25519 rather than EC, so it cannot share
+      // the ES256 branch.
+      return crypto.subtle.importKey(
+        'jwk',
+        jwk,
+        { name: 'Ed25519' },
+        false,
+        ['verify'],
+      );
+    case 'ES256':
+      return crypto.subtle.importKey(
+        'jwk',
+        jwk,
+        { name: 'ECDSA', namedCurve: 'P-256' },
+        false,
+        ['verify'],
+      );
+    case 'RS256':
+      return crypto.subtle.importKey(
+        'jwk',
+        jwk,
+        { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+        false,
+        ['verify'],
+      );
+    default:
+      throw new Error(`Unexpected token algorithm: ${alg}`);
+  }
+}
+
+// ---- base64url -------------------------------------------------------------
 
 function decodeBase64Url(value: string): string {
   return new TextDecoder().decode(base64UrlToBytes(value));

@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
-import '../../app/supabase_bootstrap.dart';
+import '../../app/neon_bootstrap.dart';
 import '../sync/sync_providers.dart';
 import 'notification_service.dart';
 import 'push_service.dart';
@@ -61,7 +61,7 @@ final pushRegistrationProvider = Provider<void>((ref) {
 
   unawaited(
     PushService.instance.start(
-      accessToken: supabaseAccessToken,
+      accessToken: neonAccessToken,
       endpoint: kFileEndpoint,
       silent: () => ref.read(notificationsSilentProvider),
     ),

@@ -2,13 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/design.dart';
-import '../../app/supabase_bootstrap.dart';
+import '../../app/neon_bootstrap.dart';
 import 'admin_access.dart';
 import 'admin_auth_providers.dart';
 import 'admin_console_shell.dart';
 import 'admin_section.dart';
 import 'admin_sign_in_page.dart';
-import 'admin_supabase.dart';
+import 'admin_neon.dart';
 
 class AdminConsoleGate extends ConsumerWidget {
   const AdminConsoleGate({
@@ -20,7 +20,7 @@ class AdminConsoleGate extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    if (!supabaseReady || !adminSupabaseReady) {
+    if (!neonReady || !adminNeonReady) {
       return const Scaffold(
         body: Center(child: Text('Admin console requires Supabase sign-in.')),
       );

@@ -1,12 +1,12 @@
 /**
  * Notably file service.
  *
- * Notes sync via Supabase Postgres; source files (PDFs, images) live in
+ * Notes sync via Neon Postgres (Data API); source files (PDFs, images) live in
  * Cloudflare R2 — 10 GB free with no egress charges, which matters when a
  * single textbook is 150 MB.
  *
  * R2 credentials must never ship inside the app, so this Worker sits in
- * front: it verifies the caller's Supabase access token, then reads or writes
+ * front: it verifies the caller's Neon Auth access token, then reads or writes
  * objects strictly under that user's own `users/{uid}/` prefix.
  *
  * Billing (PayMongo card / GCash / Maya) uses the same auth and stores entitlement
@@ -16,6 +16,7 @@
 import { requireUid } from './auth';
 import { handleAiGenerate, handleAiUsage } from './ai/gateway';
 import { handleAdmin } from './admin';
+import { handleAuthProxy } from './neon-auth-proxy';
 import { handleUserTelemetry } from './user-telemetry';
 import { deleteDeviceToken, saveDeviceToken } from './notifications';
 import {
@@ -32,21 +33,25 @@ import {
 export interface Env {
   /** R2 bucket binding (see wrangler.toml). */
   BUCKET: R2Bucket;
+  /** Managed Better Auth base URL — verifies every caller token. */
+  NEON_AUTH_BASE_URL: string;
+  /** Data API root — `public.admins` reads with the caller's JWT. */
+  NEON_DATA_API_URL?: string;
+  /** Owner connection string. Secret — reads every account's rows. */
+  NEON_DATABASE_URL?: string;
+  /** Control-plane ids + key — create and delete identities. Secret. */
+  NEON_PROJECT_ID?: string;
+  NEON_BRANCH_ID?: string;
+  NEON_API_KEY?: string;
   /** Firebase service-account JSON, for FCM push. Optional. */
   FIREBASE_SERVICE_ACCOUNT?: string;
-  /** Supabase project URL, e.g. https://xxxx.supabase.co */
-  SUPABASE_URL: string;
-  /** Public anon key — admins lookups with the caller's JWT. */
-  SUPABASE_ANON_KEY?: string;
-  /** Supabase JWT secret — optional if project uses ES256 signing keys (JWKS). */
-  SUPABASE_JWT_SECRET?: string;
-  /** Service role — create admin Auth users. Never expose to the Flutter app. */
-  SUPABASE_SERVICE_ROLE_KEY?: string;
   /** PayMongo secret API key — set via `wrangler secret put PAYMONGO_SECRET_KEY`. */
   PAYMONGO_SECRET_KEY?: string;
   /** PayMongo webhook signing secret — `wrangler secret put PAYMONGO_WEBHOOK_SECRET`. */
   PAYMONGO_WEBHOOK_SECRET?: string;
-  /** Bootstrap super-admin Supabase UUIDs (comma-separated). */
+  /** Allowed OAuth redirect prefixes, comma-separated. Empty denies all. */
+  AUTH_REDIRECT_ALLOWLIST?: string;
+  /** Bootstrap super-admin Neon Auth user ids (comma-separated). */
   ADMIN_UIDS?: string;
 
   // ---- AI gateway ---------------------------------------------------
@@ -92,6 +97,11 @@ export default {
     }
 
     const url = new URL(request.url);
+
+    // ---- Auth (Neon Auth proxy: cookie session -> bearer JWT) -------
+    if (url.pathname.startsWith('/auth/')) {
+      return handleAuthRoutes(request, env, url);
+    }
 
     // ---- Admin (voucher management) ---------------------------------
     if (url.pathname.startsWith('/admin/')) {
@@ -212,6 +222,21 @@ export default {
     }
   },
 };
+
+async function handleAuthRoutes(
+  request: Request,
+  env: Env,
+  url: URL,
+): Promise<Response> {
+  try {
+    return withCors(await handleAuthProxy(request, env, url));
+  } catch (e) {
+    // Anything thrown here is a broken upstream contract, not a bad password —
+    // those come back as 4xx from the proxy itself.
+    console.error('auth proxy failed:', e);
+    return withCors(json({ error: (e as Error).message }, 502));
+  }
+}
 
 async function handleUserRoutes(
   request: Request,

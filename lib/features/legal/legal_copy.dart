@@ -178,7 +178,7 @@ final kPrivacySections = <LegalSection>[
   LegalSection(
     'Processors',
     'We use service providers who process data on our instructions, including:\n'
-        '• Supabase — authentication and application database\n'
+        '• Neon — authentication and application database\n'
         '• Cloudflare (including R2) — file storage and our API worker\n'
         '• Apple App Store / Google Play / RevenueCat — in-app purchases where used\n'
         '• PayMongo — web payments (GCash, Maya, card)\n'

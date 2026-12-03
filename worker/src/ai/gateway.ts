@@ -29,10 +29,11 @@ import { UsageStore } from './usage';
 export interface GatewayEnv extends AiEnv {
   BUCKET: R2Bucket;
   AI_USAGE?: D1Database;
-  SUPABASE_URL: string;
-  SUPABASE_JWT_SECRET?: string;
-  SUPABASE_ANON_KEY?: string;
-  SUPABASE_SERVICE_ROLE_KEY?: string;
+  /** Verifies the caller's token — see `requireUid` / `requireUser`. */
+  NEON_AUTH_BASE_URL: string;
+  /** `isStaffUid` reads `public.admins` through these. */
+  NEON_DATA_API_URL?: string;
+  NEON_DATABASE_URL?: string;
   ADMIN_UIDS?: string;
 }
 

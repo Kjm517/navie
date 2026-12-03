@@ -1,16 +1,16 @@
 import 'dart:async';
 
 import 'package:drift/drift.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../app/neon_bootstrap.dart';
 import '../../app/providers.dart';
 import '../../features/auth/providers.dart';
 import '../db/database.dart';
 import '../network/network_status.dart';
 import '../storage/asset_store.dart';
 import 'file_sync.dart';
-import 'supabase_store.dart';
+import 'neon_store.dart';
 import 'sync_engine.dart';
 import 'sync_state.dart';
 
@@ -52,38 +52,11 @@ class SyncPausedController extends Notifier<bool> {
 
 /// Base URL of the Cloudflare Worker that fronts R2 file storage.
 ///
-/// Resolved in this order, so a deployment does not depend on remembering a
-/// build flag:
-///   1. `NOTABLY_FILE_ENDPOINT` in `.env` — set this to your own worker
-///   2. `--dart-define=NOTABLY_FILE_ENDPOINT=...` / EnvConfig
-///   3. the default below
-///
-/// Every worker lives on its own account subdomain, so the default only works
-/// for the account it was deployed from: point this at yours or the app talks
-/// to a worker that will refuse it, and files silently never move.
-/// Setting it to an empty value disables file sync; notes still replicate.
-const String _kDefaultFileEndpoint = 'https://notably-files.notably.workers.dev';
-
-String get kFileEndpoint {
-  String? fromEnv;
-  try {
-    fromEnv = dotenv.env['NOTABLY_FILE_ENDPOINT'];
-  } catch (_) {
-    // .env not loaded (tests): fall through to the compile-time value.
-  }
-  if (fromEnv != null) return _trimEndpoint(fromEnv);
-
-  const fromDefine = String.fromEnvironment('NOTABLY_FILE_ENDPOINT');
-  if (fromDefine.isNotEmpty) return _trimEndpoint(fromDefine);
-  return _kDefaultFileEndpoint;
-}
-
-/// Requests are built as `$endpoint/file?...`, so a trailing slash would send
-/// them to `//file` and the worker would not match the route.
-String _trimEndpoint(String raw) {
-  final value = raw.trim();
-  return value.endsWith('/') ? value.substring(0, value.length - 1) : value;
-}
+/// Resolution moved to `app/neon_bootstrap.dart` during the Neon migration —
+/// the same Worker now also serves `/auth/*`, so the endpoint has to be
+/// resolvable before any sync provider exists. Kept as an alias here because
+/// the name is used across file sync and the editor.
+String get kFileEndpoint => kWorkerEndpoint;
 
 /// Uploads/downloads source PDFs and images, or null when signed out.
 final fileSyncProvider = Provider<FileSync?>((ref) {
@@ -278,7 +251,7 @@ Future<Map<String, String>> _missingLocalFileDocuments(AppDatabase db) async {
   return missing;
 }
 
-/// The sync engine, or null when signed out / Supabase unavailable.
+/// The sync engine, or null when signed out / Neon unavailable.
 ///
 /// Rebuilt whenever the signed-in user changes, so signing out tears the
 /// engine down and signing in starts a fresh one for that account.
@@ -301,7 +274,14 @@ final syncEngineProvider = Provider<SyncEngine?>((ref) {
   var disposed = false;
   final engine = SyncEngine(
     db: ref.watch(databaseProvider),
-    remote: SupabaseStore(uid: user.uid),
+    remote: NeonStore(
+      uid: user.uid,
+      dataApiUrl: kNeonDataApiUrl,
+      // Re-authorised per request, so a long backfill that outlives one
+      // token keeps going instead of failing halfway with 401s.
+      accessToken: () async =>
+          ref.read(authRepositoryProvider)?.idToken(),
+    ),
     uid: user.uid,
     files: ref.watch(fileSyncProvider),
     isOnline: isOnlineNow,

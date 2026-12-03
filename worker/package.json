@@ -12,5 +12,8 @@
     "typescript": "^5.7.2",
     "vitest": "^4.1.11",
     "wrangler": "^4.0.0"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.2"
   }
 }

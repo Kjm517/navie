@@ -14,7 +14,7 @@ import '../features/settings/billing_history_screen.dart';
 import '../features/settings/global_quiz_history_page.dart';
 import '../features/settings/settings_screen.dart';
 import 'admin_route.dart';
-import 'supabase_bootstrap.dart';
+import 'neon_bootstrap.dart';
 import 'page_routes.dart';
 
 /// Top-level app routing, including the auth gate that keeps an
@@ -36,7 +36,7 @@ final routerProvider = Provider<GoRouter>((ref) {
     initialLocation: '/',
     refreshListenable: user,
     redirect: (context, state) {
-      if (!supabaseReady) return null;
+      if (!neonReady) return null;
 
       final loc = state.matchedLocation;
       final signedIn = user.value != null;

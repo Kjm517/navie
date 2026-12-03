@@ -8,7 +8,7 @@ import 'package:intl/intl.dart';
 
 import '../../app/app_version.dart';
 import '../../app/design.dart';
-import '../../app/supabase_bootstrap.dart';
+import '../../app/neon_bootstrap.dart';
 import '../../app/providers.dart';
 import '../../core/sync/sync_providers.dart';
 import '../../core/sync/sync_state.dart';
@@ -205,7 +205,7 @@ class _AccountHeader extends ConsumerWidget {
           style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
         ),
         subtitle: Text(
-          supabaseReady
+          neonReady
               ? 'Sign in to sync your notes and start your 7-day trial'
               : 'Sync is not set up — notes stay on this device',
           maxLines: 2,

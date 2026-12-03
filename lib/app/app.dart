@@ -16,7 +16,7 @@ import '../features/settings/premium_providers.dart';
 import '../features/settings/renewal_scheduler.dart';
 import '../features/settings/revenuecat_billing.dart';
 import '../features/settings/entitlements.dart';
-import 'supabase_bootstrap.dart';
+import 'neon_bootstrap.dart';
 import 'providers.dart';
 import 'router.dart';
 import 'theme.dart';
@@ -151,7 +151,7 @@ class _NotablyAppState extends ConsumerState<NotablyApp>
     ref.listen<AsyncValue<UserEntitlement>>(entitlementProvider, (prev, next) {
       next.whenData((ent) {
         if (_trialExpiredPopupShown || !ent.trialExpired) return;
-        if (supabaseReady && authState.isLoading && !_splashExpired) return;
+        if (neonReady && authState.isLoading && !_splashExpired) return;
         _trialExpiredPopupShown = true;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
@@ -161,11 +161,13 @@ class _NotablyAppState extends ConsumerState<NotablyApp>
       });
     });
 
-    // Supabase restores a persisted session asynchronously. Keep the *native*
-    // launch screen (notably_logo_splash) covering the UI until that finishes —
+    // The session is restored from disk asynchronously, so right after launch
+    // "signed out" and "not loaded yet" look identical. Keep the *native*
+    // launch screen (notably_logo_splash) covering the UI until that resolves —
     // do not paint a second Flutter splash on top of it (that looked like two
-    // launch screens). Local-only builds have nothing to wait for.
-    final holdSplash = supabaseReady && authState.isLoading && !_splashExpired;
+    // launch screens). Otherwise a signed-in user flashes through the sign-in
+    // screen on every cold start. Local-only builds have nothing to wait for.
+    final holdSplash = neonReady && authState.isLoading && !_splashExpired;
     if (!holdSplash && !_nativeSplashRemoved) {
       _nativeSplashRemoved = true;
       // After this frame so the router is already under the splash.

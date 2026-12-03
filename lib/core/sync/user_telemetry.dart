@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
-import '../../app/supabase_bootstrap.dart';
+import '../../app/neon_bootstrap.dart';
 import '../../core/sync/sync_providers.dart';
 
 class BugReportSubmitResult {
@@ -19,7 +19,7 @@ class BugReportSubmitResult {
 
 /// Fire-and-forget calls to the worker for admin analytics.
 abstract final class UserTelemetry {
-  static Future<String?> _token() => supabaseAccessToken();
+  static Future<String?> _token() => neonAccessToken();
 
   static Future<void> heartbeat({String? displayName}) async {
     final endpoint = kFileEndpoint.trim();

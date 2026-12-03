@@ -4,7 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../sync/sync_providers.dart' show kFileEndpoint;
-import '../../app/supabase_bootstrap.dart';
+import '../../app/neon_bootstrap.dart';
 
 /// Talks to the Worker's `/ai/generate` instead of a model vendor.
 ///
@@ -46,7 +46,7 @@ class AiGatewayClient {
         'AI is not configured on this build (no Worker endpoint).',
       );
     }
-    final token = await supabaseAccessToken();
+    final token = await neonAccessToken();
     if (token == null) {
       throw const AiGatewayException('Sign in to generate a quiz.');
     }
@@ -114,7 +114,7 @@ class AiGatewayClient {
   /// Month-to-date spend and, more usefully, the cache hit rate.
   Future<Map<String, dynamic>?> usage() async {
     if (!configured) return null;
-    final token = await supabaseAccessToken();
+    final token = await neonAccessToken();
     if (token == null) return null;
     final response = await _client.get(
       Uri.parse('$_endpoint/ai/usage'),
