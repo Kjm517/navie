@@ -14,6 +14,7 @@
  */
 
 import { requireUid } from './auth';
+import { isUserDeleted } from './admin-data';
 import { handleAiGenerate, handleAiUsage } from './ai/gateway';
 import { handleAdmin } from './admin';
 import { handleAuthProxy } from './neon-auth-proxy';
@@ -138,8 +139,22 @@ export default {
     // Hard scoping: a token for one user can only ever touch that user's
     // prefix, whatever key string they send.
     const objectKey = `users/${uid}/${stripLeadingSlashes(key)}`;
+    const route = `${request.method} ${url.pathname}`;
 
-    switch (`${request.method} ${url.pathname}`) {
+    // A deleted account's token stays valid until it expires, and the purge
+    // only removes what it lists. Writes are refused once the tombstone is
+    // down, and a write that raced it is undone after the fact (see
+    // `markUserDeleted`), so nothing lands under a prefix nobody will clean.
+    if (WRITE_ROUTES.has(route) && (await isUserDeleted(env.BUCKET, uid))) {
+      return json({ error: 'This account has been deleted.' }, 410);
+    }
+    const undoIfDeletedMeanwhile = async (): Promise<Response | null> => {
+      if (!(await isUserDeleted(env.BUCKET, uid))) return null;
+      await env.BUCKET.delete(objectKey);
+      return json({ error: 'This account has been deleted.' }, 410);
+    };
+
+    switch (route) {
       case 'PUT /file': {
         await env.BUCKET.put(objectKey, request.body, {
           httpMetadata: {
@@ -147,6 +162,8 @@ export default {
               request.headers.get('content-type') ?? 'application/octet-stream',
           },
         });
+        const undone = await undoIfDeletedMeanwhile();
+        if (undone) return undone;
         return json({ ok: true, key: objectKey });
       }
 
@@ -202,6 +219,8 @@ export default {
         if (parts.length === 0) return json({ error: 'No parts.' }, 400);
         const upload = env.BUCKET.resumeMultipartUpload(objectKey, uploadId);
         await upload.complete(parts);
+        const undone = await undoIfDeletedMeanwhile();
+        if (undone) return undone;
         return json({ ok: true, key: objectKey });
       }
 
@@ -222,6 +241,14 @@ export default {
     }
   },
 };
+
+/** Routes that create objects under the caller's prefix. */
+const WRITE_ROUTES = new Set([
+  'PUT /file',
+  'POST /multipart/create',
+  'PUT /multipart/part',
+  'POST /multipart/complete',
+]);
 
 async function handleAuthRoutes(
   request: Request,

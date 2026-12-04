@@ -338,9 +338,10 @@ live instead of deciding what to build.
    local-only and the sign-in screen says `NOTABLY_FILE_ENDPOINT` is missing.
 5. `wrangler secret put NEON_API_KEY` and `NEON_DATABASE_URL`; set the four vars in
    `wrangler.toml`, including `AUTH_REDIRECT_ALLOWLIST`; deploy. Then add the
-   lifecycle rule that sweeps codes from abandoned Google sign-ins (they are
-   encrypted at rest, so this is hygiene rather than the only protection):
-   `npx wrangler r2 bucket lifecycle add notably-files auth-codes auth/codes/ --expire-days 1`
+   lifecycle rule that sweeps `auth/` -- pending flows, codes from abandoned
+   Google sign-ins, and the single-use claims (they are encrypted or
+   meaningless at rest, so this is hygiene rather than the only protection):
+   `npx wrangler r2 bucket lifecycle add notably-files auth-scratch auth/ --expire-days 1`
 6. Sign up through the app. Watch the Worker log: `resolveJwt` prints a line if the JWT
    came from the body rather than `Set-Auth-Jwt`.
    - **Then test Google specifically, in a browser with no existing session.**

@@ -14,7 +14,7 @@
  *    not own. See `deleteAuthUserAndData`.
  */
 
-import { adminRoleAsOwner, purgeUserData } from './neon-sql';
+import { adminRoleAsOwner, findAuthUserById, purgeUserData } from './neon-sql';
 import { deleteNeonUser, type NeonAuthAdminEnv } from './neon-auth-admin';
 
 export interface AdminsDbEnv {
@@ -181,11 +181,34 @@ export async function deleteAuthUserAndData(
     return { deleted: false, identityDeleted: false, error: identity.error };
   }
 
-  // No error and not deleted means the management API answered 404: the
-  // identity is not there. On a retry after a half-done deletion that is the
-  // expected answer, and treating it as failure left the console reporting
-  // "the login was not deleted" about a login that is demonstrably gone.
-  // Absent is the state we were asking for.
+  // No error and not deleted means the management API answered 404. On a
+  // retry after a half-done deletion that is the expected answer, and
+  // treating it as failure left the console reporting "the login was not
+  // deleted" about a login that is gone. But a 404 also comes back for a
+  // wrong project or branch id, so it is confirmed against `neon_auth`
+  // before the rows are purged and the marker cleared on its word.
+  if (!identity.deleted) {
+    let stillThere: boolean;
+    try {
+      stillThere =
+        (await findAuthUserById(env.NEON_DATABASE_URL, targetUid)) !== null;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      return {
+        deleted: false,
+        identityDeleted: false,
+        error: `The auth API reported no such login, and that could not be confirmed: ${message}`,
+      };
+    }
+    if (stillThere) {
+      return {
+        deleted: false,
+        identityDeleted: false,
+        error:
+          'The auth API reported no such login, but it is still in neon_auth. Check NEON_PROJECT_ID and NEON_BRANCH_ID.',
+      };
+    }
+  }
   const identityGone = true;
 
   try {

@@ -85,6 +85,19 @@ void main() {
       expect((await repo.deck(id))!.cardCount, 3);
     });
 
+    test('cards added after a delete go after the survivors, not among them',
+        () async {
+      final id = await repo.createDeck(title: 'Deck', cards: draft(3));
+      final first = (await repo.cardsIn(id)).first;
+      await repo.deleteCard(first.id);
+
+      await repo.addCards(id, [const DraftCard(front: 'New', back: 'N')]);
+
+      final cards = await repo.cardsIn(id);
+      expect(cards.map((c) => c.front), ['Q1', 'Q2', 'New']);
+      expect(cards.last.orderIndex, 3);
+    });
+
     test('adding an empty list is a no-op, not an empty transaction',
         () async {
       final id = await repo.createDeck(title: 'Deck', cards: draft(2));
@@ -297,6 +310,34 @@ void main() {
       expect(await b.watchDecks().first, isEmpty);
       expect(await b.deck(aDeck), isNull);
       expect((await a.watchDecks().first).single.id, aDeck);
+    });
+
+    test("another account's cards cannot be read, edited, deleted or reviewed",
+        () async {
+      final a = FlashcardsRepository(db, ownerUid: 'a');
+      final b = FlashcardsRepository(db, ownerUid: 'b');
+      final aDeck = await a.createDeck(title: 'A', cards: draft(2));
+      final aCard = (await a.cardsIn(aDeck)).first;
+
+      expect(await b.cardsIn(aDeck), isEmpty);
+      expect(await b.watchCards(aDeck).first, isEmpty);
+
+      await b.updateCard(aCard.id, front: 'hijacked');
+      await b.deleteCard(aCard.id);
+      await b.addCards(aDeck, draft(1));
+      await b.renameDeck(aDeck, 'renamed');
+      final reviewed = await b.recordReview(aCard, ReviewGrade.good);
+      await b.deleteDeck(aDeck);
+
+      expect(reviewed, aCard);
+      final after = await a.cardsIn(aDeck);
+      expect(after, hasLength(2));
+      expect(after.first.front, aCard.front);
+      expect(after.first.repetitions, aCard.repetitions);
+      final deck = (await a.deck(aDeck))!;
+      expect(deck.title, 'A');
+      expect(deck.deletedAt, isNull);
+      expect(deck.cardCount, 2);
     });
 
     test('generated decks are marked, hand-made ones are not', () async {

@@ -443,7 +443,6 @@ export async function updateUserProfile(
   return existing;
 }
 
-/** Delete all R2 objects under users/{uid}/ and drop the index entry. */
 const PENDING_PURGE_PREFIX = 'config/pending-purges/';
 
 export interface PendingPurge {
@@ -466,24 +465,37 @@ const pendingPurgeKey = (uid: string) =>
  * anywhere that it existed. Written first and cleared only when both halves
  * are confirmed, this is that record. An existing marker keeps its original
  * `since` and contact details, which the first attempt could still read.
+ *
+ * [contact] is what the caller read from Neon before deleting the identity.
+ * The R2 index only knows accounts that have sent a heartbeat, so without it
+ * an account that never had would be listed by bare uid -- the one thing an
+ * operator cannot search for.
+ *
+ * Created with `If-None-Match: *`, not a read-then-write: two concurrent
+ * deletes would otherwise both see no marker and the second would replace
+ * the first's `since`, and a retry after the index entry was dropped would
+ * replace the contact details with nothing.
  */
 export async function markPendingPurge(
   bucket: R2Bucket,
   uid: string,
   actor: { uid: string },
+  contact?: { email?: string; displayName?: string },
 ): Promise<void> {
-  const existing = await bucket.get(pendingPurgeKey(uid));
-  if (existing) return;
+  if (await bucket.head(pendingPurgeKey(uid))) return;
   const index = await readJson<UsersIndex>(bucket, USERS_INDEX_KEY, { users: {} });
   const profile = index.users[uid];
   const marker: PendingPurge = {
     uid,
-    email: profile?.email,
-    displayName: profile?.displayName,
+    email: profile?.email ?? contact?.email,
+    displayName: profile?.displayName ?? contact?.displayName,
     since: new Date().toISOString(),
     actorUid: actor.uid,
   };
-  await bucket.put(pendingPurgeKey(uid), JSON.stringify(marker));
+  // Null when a marker appeared since the head: the earlier one stands.
+  await bucket.put(pendingPurgeKey(uid), JSON.stringify(marker), {
+    onlyIf: new Headers({ 'If-None-Match': '*' }),
+  });
 }
 
 export async function clearPendingPurge(
@@ -493,28 +505,85 @@ export async function clearPendingPurge(
   await bucket.delete(pendingPurgeKey(uid));
 }
 
+/**
+ * The most markers one user-list request reads. Each is a separate R2 get,
+ * and the list is rebuilt on every console search; past this many unfinished
+ * deletions something systemic is wrong and the operator needs the logs, not
+ * a page that times out.
+ */
+export const MAX_PENDING_PURGES_LISTED = 200;
+const PENDING_PURGE_READ_CONCURRENCY = 16;
+
 export async function listPendingPurges(
   bucket: R2Bucket,
 ): Promise<PendingPurge[]> {
-  const out: PendingPurge[] = [];
+  const keys: string[] = [];
   let cursor: string | undefined;
   do {
     const page = await bucket.list({ prefix: PENDING_PURGE_PREFIX, cursor, limit: 1000 });
     for (const obj of page.objects) {
-      const body = await bucket.get(obj.key);
-      if (!body) continue;
-      try {
-        const marker = JSON.parse(await body.text()) as PendingPurge;
-        if (marker.uid) out.push(marker);
-      } catch {
-        // A corrupt marker is skipped, not fatal to the whole user list.
-      }
+      if (keys.length >= MAX_PENDING_PURGES_LISTED) break;
+      keys.push(obj.key);
     }
-    cursor = page.truncated ? page.cursor : undefined;
+    cursor =
+      page.truncated && keys.length < MAX_PENDING_PURGES_LISTED
+        ? page.cursor
+        : undefined;
   } while (cursor);
+
+  // Read in parallel, a bounded number at a time: one get per marker in
+  // series made the user list slower with every failed deletion.
+  const read = async (key: string): Promise<PendingPurge | null> => {
+    const body = await bucket.get(key);
+    if (!body) return null;
+    try {
+      const marker = JSON.parse(await body.text()) as PendingPurge;
+      return marker.uid ? marker : null;
+    } catch {
+      // A corrupt marker is skipped, not fatal to the whole user list.
+      return null;
+    }
+  };
+  const out: PendingPurge[] = [];
+  for (let i = 0; i < keys.length; i += PENDING_PURGE_READ_CONCURRENCY) {
+    const batch = await Promise.all(
+      keys.slice(i, i + PENDING_PURGE_READ_CONCURRENCY).map(read),
+    );
+    for (const marker of batch) if (marker) out.push(marker);
+  }
   return out;
 }
 
+const DELETED_USER_PREFIX = 'config/deleted-users/';
+const deletedUserKey = (uid: string) =>
+  DELETED_USER_PREFIX + encodeURIComponent(uid);
+
+/**
+ * Permanent record that [uid] was deleted, written before any of its files
+ * are.
+ *
+ * The purge lists `users/{uid}/` and deletes what it finds, but the user's
+ * bearer token stays valid until it expires, so an upload that landed after
+ * the listing survived the purge -- a file belonging to nobody, that nothing
+ * would ever clean up. The upload path checks this before and after it
+ * writes. Never cleared: Neon does not reuse user ids, so a tombstone cannot
+ * shadow a new account.
+ */
+export async function markUserDeleted(
+  bucket: R2Bucket,
+  uid: string,
+): Promise<void> {
+  await bucket.put(deletedUserKey(uid), new Date().toISOString());
+}
+
+export async function isUserDeleted(
+  bucket: R2Bucket,
+  uid: string,
+): Promise<boolean> {
+  return (await bucket.head(deletedUserKey(uid))) !== null;
+}
+
+/** Delete all R2 objects under users/{uid}/ and drop the index entry. */
 export async function deleteUserData(
   bucket: R2Bucket,
   uid: string,

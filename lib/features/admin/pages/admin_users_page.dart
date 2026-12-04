@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../app/design.dart';
 import '../admin_access.dart';
 import '../admin_api.dart';
+import '../admin_auth_providers.dart';
 import '../admin_dates.dart';
 import '../csv_export.dart';
 import '../widgets/admin_widgets.dart';
@@ -53,8 +54,19 @@ String _formatDay(DateTime dt) {
 /// console can fetch. This is the only place the retry target survives a
 /// refresh, a new search, or leaving the Users page -- not page state, which
 /// went with the page.
+///
+/// Keyed by the signed-in admin's uid. The provider outlives a sign-out, and
+/// one global map showed the next operator on the same browser the accounts
+/// -- emails included -- that the previous one had been deleting.
 final _unfinishedDeletionsProvider =
-    StateProvider<Map<String, AdminUserRow>>((ref) => const {});
+    StateProvider.family<Map<String, AdminUserRow>, String>(
+  (ref, adminUid) => const {},
+);
+
+/// The signed-in admin's uid, or null while signed out or loading -- in
+/// which case there is no one to remember unfinished deletions for.
+String? _adminUid(WidgetRef ref) =>
+    ref.watch(adminAuthStateProvider).asData?.value?.uid;
 
 class AdminUsersPage extends ConsumerStatefulWidget {
   const AdminUsersPage({super.key});
@@ -186,7 +198,14 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
     );
     if (ok != true || !mounted) return;
 
-    final unfinishedDeletions = ref.read(_unfinishedDeletionsProvider.notifier);
+    final adminUid = ref.read(adminAuthStateProvider).asData?.value?.uid;
+    final unfinishedDeletions = adminUid == null
+        ? null
+        : ref.read(_unfinishedDeletionsProvider(adminUid).notifier);
+    // Known to be half-deleted before this attempt: from an earlier attempt
+    // in this session, or the Worker's durable marker.
+    final wasUnfinished = user.pendingPurge ||
+        (unfinishedDeletions?.state.containsKey(user.uid) ?? false);
     setState(() => _deleting.add(user.uid));
     try {
       final result = await api.deleteUser(user.uid);
@@ -201,14 +220,14 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
       // Kept until a retry actually finishes. A retry whose identity call
       // errors reports identityDeleted=false, and keying on that alone
       // dropped an account whose rows were still in Postgres.
-      _setUnfinished(
-        unfinishedDeletions,
-        user,
-        unfinished: !result.authDeleted &&
-            (result.identityDeleted ||
-                unfinishedDeletions.state.containsKey(user.uid) ||
-                user.pendingPurge),
-      );
+      if (unfinishedDeletions != null) {
+        _setUnfinished(
+          unfinishedDeletions,
+          user,
+          unfinished:
+              !result.authDeleted && (result.identityDeleted || wasUnfinished),
+        );
+      }
       if (mounted) {
         // Three outcomes, not two. The middle one — login gone, rows left
         // behind — used to read as "Login was not deleted", which sent the
@@ -219,6 +238,15 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
         } else if (result.identityDeleted) {
           message = 'Partly deleted $label: the login is gone, but their '
               'data could not be cleared. Delete again to finish.';
+        } else if (wasUnfinished) {
+          // A retry of a deletion that had already removed the login. Its
+          // identity call failing says nothing about a login that is gone;
+          // "the login was not deleted" sent the operator after the wrong
+          // half. What is true is that cleanup has still not finished.
+          final reason = result.authError;
+          message = 'Cleanup for $label is still incomplete'
+              '${reason == null || reason.isEmpty ? '' : ': $reason'}. '
+              'Delete again to retry.';
         } else {
           message = 'Deleted $label\u2019s files. The login was not deleted.';
         }
@@ -244,7 +272,10 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
     final t = context.tokens;
     final usersAsync = ref.watch(adminUsersProvider(_query));
     final canWrite = ref.watch(adminCanWriteProvider);
-    final unfinished = ref.watch(_unfinishedDeletionsProvider);
+    final adminUid = _adminUid(ref);
+    final unfinished = adminUid == null
+        ? const <String, AdminUserRow>{}
+        : ref.watch(_unfinishedDeletionsProvider(adminUid));
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(24),

@@ -24,6 +24,7 @@ import {
   listUsers,
   markPendingPurge,
   clearPendingPurge,
+  markUserDeleted,
   removeTeamMember,
   setSubscription,
   updateBugStatus,
@@ -41,7 +42,7 @@ import {
   listAdmins,
   upsertAdmin,
 } from './admins-db';
-import { deleteAdminAsOwner } from './neon-sql';
+import { deleteAdminAsOwner, findAuthUserById } from './neon-sql';
 import {
   createNeonUser,
   searchAuthUsers,
@@ -201,10 +202,25 @@ export async function handleAdmin(
       return json({ error: 'You cannot delete your own account from here.' }, 400);
     }
 
+    // Contact details while the identity still exists. The R2 index only
+    // holds accounts that sent a heartbeat; for any other, this is the last
+    // moment the email can be read, and a marker without it leaves the
+    // operator a bare uid to search for. Best-effort: an unreachable
+    // database must not stop a deletion, it only costs the label.
+    let contact: { email?: string; displayName?: string } | undefined;
+    try {
+      contact = (await findAuthUserById(env.NEON_DATABASE_URL, uid)) ?? undefined;
+    } catch {
+      contact = undefined;
+    }
+
     // Durable before anything is deleted: from here until both halves are
     // confirmed, the account stays findable in the console even if this
     // request dies, its response is lost, or the operator closes the tab.
-    await markPendingPurge(env.BUCKET, uid, actor);
+    await markPendingPurge(env.BUCKET, uid, actor, contact);
+    // Before the file purge lists `users/{uid}/`: the upload path refuses,
+    // and cleans up after, any write that races it. See `markUserDeleted`.
+    await markUserDeleted(env.BUCKET, uid);
 
     const result = await deleteUserData(env.BUCKET, uid, actor);
 
@@ -212,11 +228,11 @@ export async function handleAdmin(
     // cover whichever of the two had been set up. Identity and rows both live
     // behind credentials this Worker holds, so there is no fallback to pick.
     const identity = await deleteAuthUserAndData(env, uid);
-    // `deleted` reports the IDENTITY only. When the identity goes but the row
-    // purge fails, `deleteAuthUserAndData` returns deleted:true *with* an
-    // error, and reporting that as a clean success left an account that
-    // cannot sign in while its notes sit in Postgres, invisible and
-    // unattributed. Incomplete until both halves land.
+    // `deleted` is true only when BOTH halves are done: the identity is gone
+    // (deleted now, or confirmed absent in `neon_auth` after a 404) and the
+    // rows are purged. `identityDeleted` covers the first half alone, and is
+    // true when the purge then failed -- an account that cannot sign in while
+    // its notes still sit in Postgres. Only `deleted` clears the marker.
     const authDeleted = identity.deleted;
     const authError = identity.error;
     if (authDeleted) await clearPendingPurge(env.BUCKET, uid);
@@ -604,8 +620,9 @@ export async function handleAdmin(
         502,
       );
     }
+    const stillBootstrap = parseAdminUids(env.ADMIN_UIDS).has(uid);
     if (!removedFromDb && !removedFromR2) {
-      if (parseAdminUids(env.ADMIN_UIDS).has(uid)) {
+      if (stillBootstrap) {
         return json(
           {
             error:
@@ -623,6 +640,20 @@ export async function handleAdmin(
         action: 'team.remove',
         target: uid,
       });
+    }
+    if (stillBootstrap) {
+      // The stored grants are gone, but ADMIN_UIDS grants admin on every
+      // request regardless, so "removed" would be false. Say what is left.
+      return json(
+        {
+          ok: false,
+          removedFromDb,
+          removedFromR2,
+          error:
+            'Removed the stored grant, but this uid is also in ADMIN_UIDS (worker env) and keeps admin access until it is removed from wrangler secrets.',
+        },
+        409,
+      );
     }
     return json({ ok: true });
   }

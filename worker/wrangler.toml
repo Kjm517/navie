@@ -54,13 +54,18 @@ AUTH_REDIRECT_ALLOWLIST = "notably://auth,http://localhost:5000"
 # that can read every account's rows:
 #   wrangler secret put NEON_DATABASE_URL
 #
-# Pending OAuth codes live in the R2 bucket above, under auth/codes/, and are
-# deleted when redeemed — so there is no signing secret to configure. The
-# callback URL carries only an opaque id; the record is named by a hash of it
-# and encrypted under a key derived from it, so the bucket alone reveals
-# nothing. Codes from abandoned sign-ins are swept by a lifecycle rule (R2's
-# smallest unit is a day; a code is only redeemable for two minutes anyway):
-#   npx wrangler r2 bucket lifecycle add notably-files auth-codes auth/codes/ --expire-days 1
+# Short-lived Google sign-in state lives in the R2 bucket above, under auth/:
+# pending flows (auth/flows/), one-time codes (auth/codes/) and the
+# single-use claims that stop either being redeemed twice (auth/claims/).
+# Flows and codes are deleted when used -- so there is no signing secret to
+# configure. The callback URL carries only an opaque id; a record is named by
+# a hash of it and encrypted under a key derived from it, so the bucket alone
+# reveals nothing. Leftovers from abandoned sign-ins, and every claim, are
+# swept by one lifecycle rule over the whole prefix (R2's smallest unit is a
+# day; nothing under auth/ is usable for more than ten minutes anyway):
+#   npx wrangler r2 bucket lifecycle add notably-files auth-scratch auth/ --expire-days 1
+# If you added the older rule on auth/codes/ only, replace it with this one:
+#   npx wrangler r2 bucket lifecycle remove notably-files --name auth-codes
 #
 # PayMongo (GCash / Maya) — set before enabling wallet checkout:
 #   wrangler secret put PAYMONGO_SECRET_KEY

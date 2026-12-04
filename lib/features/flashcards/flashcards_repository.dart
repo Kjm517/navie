@@ -40,6 +40,20 @@ class FlashcardsRepository {
       ? d.ownerUid.isNull()
       : d.ownerUid.isNull() | d.ownerUid.equals(ownerUid!);
 
+  /// True for cards in a deck [_owned] admits.
+  ///
+  /// Cards carry no owner of their own -- they belong to whoever owns their
+  /// deck -- so every card read and write goes through this. Without it a
+  /// deck id was enough to read, edit, delete or review another account's
+  /// cards on a shared device.
+  Expression<bool> _cardOwned($FlashcardsTable c) {
+    final decks = _db.flashcardDecks;
+    final ownedIds = _db.selectOnly(decks)
+      ..addColumns([decks.id])
+      ..where(_owned(decks));
+    return c.deckId.isInQuery(ownedIds);
+  }
+
   // ---- Reads ---------------------------------------------------------------
 
   /// Decks, newest first. Soft-deleted ones are excluded.
@@ -63,16 +77,26 @@ class FlashcardsRepository {
 
   Stream<List<Flashcard>> watchCards(String deckId) {
     final q = _db.select(_db.flashcards)
-      ..where((c) => c.deckId.equals(deckId) & c.deletedAt.isNull())
+      ..where(
+        (c) => c.deckId.equals(deckId) & c.deletedAt.isNull() & _cardOwned(c),
+      )
       ..orderBy([(c) => OrderingTerm.asc(c.orderIndex)]);
     return q.watch();
   }
 
   Future<List<Flashcard>> cardsIn(String deckId) {
     final q = _db.select(_db.flashcards)
-      ..where((c) => c.deckId.equals(deckId) & c.deletedAt.isNull())
+      ..where(
+        (c) => c.deckId.equals(deckId) & c.deletedAt.isNull() & _cardOwned(c),
+      )
       ..orderBy([(c) => OrderingTerm.asc(c.orderIndex)]);
     return q.get();
+  }
+
+  Future<Flashcard?> _ownedCard(String cardId) {
+    return (_db.select(_db.flashcards)
+          ..where((c) => c.id.equals(cardId) & _cardOwned(c)))
+        .getSingleOrNull();
   }
 
   Future<FlashcardDeck?> deck(String deckId) {
@@ -121,15 +145,30 @@ class FlashcardsRepository {
     if (cards.isEmpty) return;
     final now = DateTime.now();
     await _db.transaction(() async {
-      final existing = await cardsIn(deckId);
+      if (await deck(deckId) == null) return;
       await _insertCards(
         deckId,
         cards,
-        startIndex: existing.length,
+        startIndex: await _nextOrderIndex(deckId),
         now: now,
       );
       await _refreshCardCount(deckId, now: now);
     });
+  }
+
+  /// One past the highest `orderIndex` in the deck, deleted cards included.
+  ///
+  /// Not the live card count: after a delete the count is lower than the
+  /// last index, so new cards were numbered into the range the survivors
+  /// already used and sorted in among them instead of after them.
+  Future<int> _nextOrderIndex(String deckId) async {
+    final maxIndex = _db.flashcards.orderIndex.max();
+    final query = _db.selectOnly(_db.flashcards)
+      ..addColumns([maxIndex])
+      ..where(_db.flashcards.deckId.equals(deckId));
+    final row = await query.getSingle();
+    final highest = row.read(maxIndex);
+    return highest == null ? 0 : highest + 1;
   }
 
   Future<void> _insertCards(
@@ -167,7 +206,8 @@ class FlashcardsRepository {
     String? hint,
   }) async {
     final now = DateTime.now();
-    await (_db.update(_db.flashcards)..where((c) => c.id.equals(cardId)))
+    await (_db.update(_db.flashcards)
+          ..where((c) => c.id.equals(cardId) & _cardOwned(c)))
         .write(
       FlashcardsCompanion(
         front: front == null ? const Value.absent() : Value(front),
@@ -180,7 +220,8 @@ class FlashcardsRepository {
   }
 
   Future<void> renameDeck(String deckId, String title) async {
-    await (_db.update(_db.flashcardDecks)..where((d) => d.id.equals(deckId)))
+    await (_db.update(_db.flashcardDecks)
+          ..where((d) => d.id.equals(deckId) & _owned(d)))
         .write(
       FlashcardDecksCompanion(
         title: Value(title),
@@ -196,9 +237,7 @@ class FlashcardsRepository {
   /// has no row to learn about, so the card would reappear on the next pull.
   Future<void> deleteCard(String cardId) async {
     final now = DateTime.now();
-    final card = await (_db.select(_db.flashcards)
-          ..where((c) => c.id.equals(cardId)))
-        .getSingleOrNull();
+    final card = await _ownedCard(cardId);
     if (card == null) return;
 
     await _db.transaction(() async {
@@ -218,6 +257,9 @@ class FlashcardsRepository {
   Future<void> deleteDeck(String deckId) async {
     final now = DateTime.now();
     await _db.transaction(() async {
+      // Checked first, because the card update below matches on deck id
+      // alone -- it must not run for a deck this account does not own.
+      if (await deck(deckId) == null) return;
       await (_db.update(_db.flashcardDecks)..where((d) => d.id.equals(deckId)))
           .write(
         FlashcardDecksCompanion(
@@ -274,16 +316,18 @@ class FlashcardsRepository {
   /// same sitting, and scheduling from that stale snapshot overwrote the
   /// lapse and the reduced ease the first answer had just saved. Returns the
   /// card as now stored, for the caller to re-queue.
+  ///
+  /// A card that is not this account's -- or no longer exists -- is returned
+  /// unchanged and nothing is written: scheduling from the caller's copy
+  /// would write a row this account does not own.
   Future<Flashcard> recordReview(
     Flashcard card,
     ReviewGrade grade, {
     DateTime? now,
   }) {
     return _db.transaction(() async {
-      final stored = await (_db.select(_db.flashcards)
-            ..where((c) => c.id.equals(card.id)))
-          .getSingleOrNull();
-      final current = stored ?? card;
+      final current = await _ownedCard(card.id);
+      if (current == null) return card;
       final next = applyReview(srsStateOf(current), grade, now: now);
       final updated = current.copyWith(
         ease: next.ease,

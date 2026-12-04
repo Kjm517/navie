@@ -951,7 +951,10 @@ void main() {
   });
 
   test('a review answered while its card uploads is not lost', () async {
-    final repo = FlashcardsRepository(deviceA);
+    // Signed in, as the study screen is whenever sync runs: the sync claims
+    // unowned decks for this account, and a local-only repository may not
+    // write to them afterwards.
+    final repo = FlashcardsRepository(deviceA, ownerUid: 'user-1');
     final deckId = await repo.createDeck(
       title: 'Deck',
       cards: const [DraftCard(front: 'Q', back: 'A')],
@@ -1004,5 +1007,59 @@ void main() {
       cloud.flashcards.values.map((r) => r.data['deckId']),
       everyElement(mine),
     );
+  });
+
+  test('a card that arrives before its deck is taken on a later pull',
+      () async {
+    // Both written an hour ago: older than any incremental window, so only
+    // a held cursor brings them back.
+    final then = DateTime.now().subtract(const Duration(hours: 1));
+    cloud.flashcards['card-early'] = RemoteRecord(
+      id: 'card-early',
+      data: const {'deckId': 'deck-late', 'front': 'Q', 'back': 'A'},
+      updatedAt: then,
+    );
+
+    final sync = engine(deviceB);
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+    expect(await deviceB.select(deviceB.flashcards).get(), isEmpty);
+
+    cloud.flashcardDecks['deck-late'] = RemoteRecord(
+      id: 'deck-late',
+      data: const {'title': 'Late'},
+      updatedAt: then,
+    );
+    await sync.syncNow();
+
+    final cards = await deviceB.select(deviceB.flashcards).get();
+    expect(cards.map((c) => c.id), ['card-early']);
+  });
+
+  test("a pulled card is never attached to another account's deck",
+      () async {
+    final theirs = await FlashcardsRepository(deviceB, ownerUid: 'user-2')
+        .createDeck(title: 'Theirs', cards: const []);
+    cloud.flashcards['card-x'] = RemoteRecord(
+      id: 'card-x',
+      data: {'deckId': theirs, 'front': 'Q', 'back': 'A'},
+      updatedAt: DateTime.now(),
+    );
+    cloud.flashcardDecks[theirs] = RemoteRecord(
+      id: theirs,
+      data: const {'title': 'Overwritten'},
+      updatedAt: DateTime.now().add(const Duration(minutes: 1)),
+    );
+
+    final sync = engine(deviceB);
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    final deck = await (deviceB.select(deviceB.flashcardDecks)
+          ..where((d) => d.id.equals(theirs)))
+        .getSingle();
+    expect(deck.ownerUid, 'user-2');
+    expect(deck.title, 'Theirs');
+    expect(await deviceB.select(deviceB.flashcards).get(), isEmpty);
   });
 }

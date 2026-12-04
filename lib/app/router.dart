@@ -46,14 +46,19 @@ final routerProvider = Provider<GoRouter>((ref) {
 
       if (!signedIn) {
         if (admin) return null;
-        // Keep the PKCE `code` on the URL so Supabase can exchange it.
-        // Redirecting to bare /sign-in was dropping Google's callback.
+        // Keep Google's callback on the URL so the sign-in screen can redeem
+        // it. Redirecting to bare /sign-in dropped it. The Worker returns the
+        // code in the *fragment* (it never reaches a server log), so the
+        // fragment is checked too, and the redirect keeps both query and
+        // fragment rather than rebuilding the URL from the query alone.
+        final fragment = _fragmentParams(state.uri);
         final oauth = state.uri.queryParameters.containsKey('code') ||
-            state.uri.queryParameters.containsKey('error');
+            state.uri.queryParameters.containsKey('error') ||
+            fragment.containsKey('code') ||
+            fragment.containsKey('error');
         if (oauth) {
-          final q = state.uri.query;
           if (loc == '/sign-in') return null;
-          return q.isEmpty ? '/sign-in' : '/sign-in?$q';
+          return state.uri.replace(path: '/sign-in').toString();
         }
         return loc == '/sign-in' ? null : '/sign-in';
       }
@@ -166,3 +171,14 @@ final routerProvider = Provider<GoRouter>((ref) {
     },
   );
 });
+
+/// The fragment as key/value pairs, or empty when it is not a query string
+/// (a hash-routed path, say) -- which is never an OAuth callback.
+Map<String, String> _fragmentParams(Uri uri) {
+  if (uri.fragment.isEmpty) return const {};
+  try {
+    return Uri.splitQueryString(uri.fragment);
+  } on FormatException {
+    return const {};
+  }
+}

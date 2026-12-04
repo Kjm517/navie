@@ -86,6 +86,12 @@ class SyncEngine {
   /// restart forever on "Downloading file…".
   bool _missedUpdate = false;
 
+  /// Set by a pull that had to skip a record it will be able to take later
+  /// (a card whose deck has not arrived). The run then leaves
+  /// [_lastSyncedAt] where it was, so the next pull asks for that record
+  /// again; advancing past it lost the card for good once its deck arrived.
+  bool _holdCursor = false;
+
   /// Last progress fraction emitted — reused when tagging a file download.
   double _lastProgress = 0;
 
@@ -310,10 +316,11 @@ class SyncEngine {
     // skips anything that landed during a long pull — the other device's
     // PDF import is the usual casualty.
     final startedAt = DateTime.now();
+    _holdCursor = false;
     try {
       await _push(full: full);
       final missingFiles = await _pull(full: full);
-      _lastSyncedAt = startedAt;
+      if (!_holdCursor) _lastSyncedAt = startedAt;
       final pendingUploads = await _pendingFileUploadCount();
       final pendingDownloads = missingFiles.length;
       final pendingPages = await _pendingDirtyPageCount();
@@ -668,59 +675,80 @@ class SyncEngine {
       since: since,
     );
     for (final record in records) {
-      final local = await (_db.select(
-        _db.flashcardDecks,
-      )..where((d) => d.id.equals(record.id))).getSingleOrNull();
-      if (local != null &&
-          !remoteWins(
-            localUpdatedAt: local.updatedAt,
-            remoteUpdatedAt: record.updatedAt,
-            remoteDeletedAt: record.deletedAt,
-          )) {
-        continue;
-      }
-
       // Only link a document this device actually has; a dangling id would
       // fail the foreign key and take the whole pull down with it.
       final documentId = record.data['documentId'] as String?;
-      String? linkedDocumentId;
-      if (documentId != null) {
-        final owner = await (_db.select(
-          _db.documents,
-        )..where((d) => d.id.equals(documentId))).getSingleOrNull();
-        if (owner != null) linkedDocumentId = documentId;
-      }
 
-      await _db.into(_db.flashcardDecks).insertOnConflictUpdate(
-            FlashcardDecksCompanion.insert(
-              id: record.id,
-              documentId: Value(linkedDocumentId),
-              title: record.data['title'] as String? ?? 'Untitled deck',
-              sourceLabel: Value(record.data['sourceLabel'] as String? ?? ''),
-              cardCount:
-                  Value((record.data['cardCount'] as num?)?.toInt() ?? 0),
-              // Pulled under this account's credentials, so it is this
-              // account's deck.
-              ownerUid: Value(uid),
-              generated: Value(record.data['generated'] as bool? ?? false),
-              createdAt: Value(
-                DateTime.tryParse(record.data['createdAt'] as String? ?? '') ??
-                    record.updatedAt,
+      // Read, compare and write in one transaction. Outside one, a local
+      // edit landing between the last-write-wins check and the upsert was
+      // overwritten by the older remote row it had just beaten.
+      await _db.transaction(() async {
+        final local = await (_db.select(
+          _db.flashcardDecks,
+        )..where((d) => d.id.equals(record.id))).getSingleOrNull();
+        // Another account's deck on this device is never overwritten by
+        // this account's pull, whatever the timestamps say.
+        if (local != null &&
+            local.ownerUid != null &&
+            local.ownerUid != uid) {
+          return;
+        }
+        if (local != null &&
+            !remoteWins(
+              localUpdatedAt: local.updatedAt,
+              remoteUpdatedAt: record.updatedAt,
+              remoteDeletedAt: record.deletedAt,
+            )) {
+          return;
+        }
+
+        String? linkedDocumentId;
+        if (documentId != null) {
+          final owner = await (_db.select(
+            _db.documents,
+          )..where((d) => d.id.equals(documentId))).getSingleOrNull();
+          if (owner != null) linkedDocumentId = documentId;
+        }
+
+        await _db.into(_db.flashcardDecks).insertOnConflictUpdate(
+              FlashcardDecksCompanion.insert(
+                id: record.id,
+                documentId: Value(linkedDocumentId),
+                title: record.data['title'] as String? ?? 'Untitled deck',
+                sourceLabel:
+                    Value(record.data['sourceLabel'] as String? ?? ''),
+                cardCount:
+                    Value((record.data['cardCount'] as num?)?.toInt() ?? 0),
+                // Pulled under this account's credentials, so it is this
+                // account's deck.
+                ownerUid: Value(uid),
+                generated: Value(record.data['generated'] as bool? ?? false),
+                createdAt: Value(
+                  DateTime.tryParse(
+                        record.data['createdAt'] as String? ?? '',
+                      ) ??
+                      record.updatedAt,
+                ),
+                updatedAt: Value(record.updatedAt),
+                deletedAt: Value(record.deletedAt),
+                dirty: const Value(false),
+                remoteUpdatedAt: Value(record.updatedAt),
               ),
-              updatedAt: Value(record.updatedAt),
-              deletedAt: Value(record.deletedAt),
-              dirty: const Value(false),
-              remoteUpdatedAt: Value(record.updatedAt),
-            ),
-          );
+            );
+      });
     }
   }
 
   /// Brings cards down, schedule and all.
   ///
+  /// Only into decks this account owns: a card id is not enough to trust
+  /// the deck it names, and a pull must never attach a card to another
+  /// account's deck on a shared device.
+  ///
   /// A card whose deck has not arrived yet is skipped rather than inserted
-  /// against a missing row - the next pull, with the deck present, takes it.
-  /// Decks are pulled first in the same run, so this is rare.
+  /// against a missing row, and the run holds the sync cursor so the next
+  /// pull asks for it again. Decks are pulled first in the same run, so this
+  /// is rare -- but advancing past it lost the card permanently.
   Future<void> _pullFlashcards(DateTime? since) async {
     final records = await _remote.fetchChanged(
       RemoteCollection.flashcards,
@@ -730,53 +758,63 @@ class SyncEngine {
       final deckId = record.data['deckId'] as String?;
       if (deckId == null) continue;
 
-      final local = await (_db.select(
-        _db.flashcards,
-      )..where((c) => c.id.equals(record.id))).getSingleOrNull();
-      if (local != null &&
-          !remoteWins(
-            localUpdatedAt: local.updatedAt,
-            remoteUpdatedAt: record.updatedAt,
-            remoteDeletedAt: record.deletedAt,
-          )) {
-        continue;
-      }
+      // Read, compare and write in one transaction, as for decks: a review
+      // answered between the check and the upsert was otherwise overwritten
+      // by the older remote schedule.
+      final deckMissing = await _db.transaction(() async {
+        final deck = await (_db.select(
+          _db.flashcardDecks,
+        )..where((d) => d.id.equals(deckId))).getSingleOrNull();
+        if (deck == null) return true;
+        if (deck.ownerUid != uid) return false;
 
-      final deck = await (_db.select(
-        _db.flashcardDecks,
-      )..where((d) => d.id.equals(deckId))).getSingleOrNull();
-      if (deck == null) continue;
+        final local = await (_db.select(
+          _db.flashcards,
+        )..where((c) => c.id.equals(record.id))).getSingleOrNull();
+        if (local != null &&
+            !remoteWins(
+              localUpdatedAt: local.updatedAt,
+              remoteUpdatedAt: record.updatedAt,
+              remoteDeletedAt: record.deletedAt,
+            )) {
+          return false;
+        }
 
-      await _db.into(_db.flashcards).insertOnConflictUpdate(
-            FlashcardsCompanion.insert(
-              id: record.id,
-              deckId: deckId,
-              front: record.data['front'] as String? ?? '',
-              back: record.data['back'] as String? ?? '',
-              hint: Value(record.data['hint'] as String?),
-              sourcePage: Value((record.data['sourcePage'] as num?)?.toInt()),
-              orderIndex:
-                  Value((record.data['orderIndex'] as num?)?.toInt() ?? 0),
-              ease: Value((record.data['ease'] as num?)?.toDouble() ?? 2.5),
-              intervalDays:
-                  Value((record.data['intervalDays'] as num?)?.toInt() ?? 0),
-              repetitions:
-                  Value((record.data['repetitions'] as num?)?.toInt() ?? 0),
-              lapses: Value((record.data['lapses'] as num?)?.toInt() ?? 0),
-              dueAt: Value(
-                DateTime.tryParse(record.data['dueAt'] as String? ?? ''),
-              ),
-              lastReviewedAt: Value(
-                DateTime.tryParse(
-                  record.data['lastReviewedAt'] as String? ?? '',
+        await _db.into(_db.flashcards).insertOnConflictUpdate(
+              FlashcardsCompanion.insert(
+                id: record.id,
+                deckId: deckId,
+                front: record.data['front'] as String? ?? '',
+                back: record.data['back'] as String? ?? '',
+                hint: Value(record.data['hint'] as String?),
+                sourcePage:
+                    Value((record.data['sourcePage'] as num?)?.toInt()),
+                orderIndex:
+                    Value((record.data['orderIndex'] as num?)?.toInt() ?? 0),
+                ease: Value((record.data['ease'] as num?)?.toDouble() ?? 2.5),
+                intervalDays: Value(
+                  (record.data['intervalDays'] as num?)?.toInt() ?? 0,
                 ),
+                repetitions:
+                    Value((record.data['repetitions'] as num?)?.toInt() ?? 0),
+                lapses: Value((record.data['lapses'] as num?)?.toInt() ?? 0),
+                dueAt: Value(
+                  DateTime.tryParse(record.data['dueAt'] as String? ?? ''),
+                ),
+                lastReviewedAt: Value(
+                  DateTime.tryParse(
+                    record.data['lastReviewedAt'] as String? ?? '',
+                  ),
+                ),
+                updatedAt: Value(record.updatedAt),
+                deletedAt: Value(record.deletedAt),
+                dirty: const Value(false),
+                remoteUpdatedAt: Value(record.updatedAt),
               ),
-              updatedAt: Value(record.updatedAt),
-              deletedAt: Value(record.deletedAt),
-              dirty: const Value(false),
-              remoteUpdatedAt: Value(record.updatedAt),
-            ),
-          );
+            );
+        return false;
+      });
+      if (deckMissing) _holdCursor = true;
     }
   }
 
