@@ -8,8 +8,10 @@ import {
   settlePendingPurge,
   isUserDeleted,
   listPendingPurges,
+  listUsers,
   markPendingPurge,
   markUserDeleted,
+  unmarkUserDeleted,
 } from './admin-data';
 
 /**
@@ -217,6 +219,41 @@ describe('pending purge markers', () => {
     expect(hits.map((m) => m.uid)).toEqual([last]);
   });
 
+  it('finds a mixed-case legacy uid past the bound from the console search', async () => {
+    const b = new FakeBucket();
+    for (let i = 0; i < MAX_PENDING_PURGES_LISTED + 50; i++) {
+      const uid = `Legacy_${String(i).padStart(3, '0')}`;
+      await b.put(
+        `config/pending-purges/${uid}.json`,
+        JSON.stringify({ uid, since: '', actorUid: 'x' }),
+      );
+    }
+    const last = `Legacy_${MAX_PENDING_PURGES_LISTED + 49}`;
+    // listUsers lowercases for matching; the key lookup must not.
+    const rows = await listUsers(b as unknown as R2Bucket, last);
+    expect(rows.map((r) => r.uid)).toEqual([last]);
+  });
+
+  it('keeps an exact uid match when more than the bound also match', async () => {
+    const b = new FakeBucket();
+    for (let i = 0; i < MAX_PENDING_PURGES_LISTED + 50; i++) {
+      await markPendingPurge(b as unknown as R2Bucket, `ax_${i}`, actor);
+    }
+    await markPendingPurge(b as unknown as R2Bucket, 'x', actor);
+    const hits = await listPendingPurges(b as unknown as R2Bucket, 'x');
+    expect(hits).toHaveLength(MAX_PENDING_PURGES_LISTED);
+    expect(hits[0].uid).toBe('x');
+  });
+
+  it('finds a clipped name by the part that was clipped', async () => {
+    const b = new FakeBucket();
+    await markPendingPurge(b as unknown as R2Bucket, 'u6', actor, {
+      displayName: `${'a'.repeat(256)}Needle`,
+    });
+    const hits = await listPendingPurges(b as unknown as R2Bucket, 'needle');
+    expect(hits.map((m) => m.uid)).toEqual(['u6']);
+  });
+
   it('still reads markers written before they carried metadata', async () => {
     const b = new FakeBucket();
     await b.put(
@@ -249,6 +286,13 @@ describe('deleted-user tombstones', () => {
     expect(await isUserDeleted(b as unknown as R2Bucket, 'u9')).toBe(true);
     await clearPendingPurge(b as unknown as R2Bucket, 'u9');
     expect(await isUserDeleted(b as unknown as R2Bucket, 'u9')).toBe(true);
+  });
+
+  it('can be lifted for a deletion that did not take', async () => {
+    const b = new FakeBucket();
+    await markUserDeleted(b as unknown as R2Bucket, 'u11');
+    await unmarkUserDeleted(b as unknown as R2Bucket, 'u11');
+    expect(await isUserDeleted(b as unknown as R2Bucket, 'u11')).toBe(false);
   });
 
   it('does not mark a uid that merely shares a prefix', async () => {
@@ -296,6 +340,27 @@ describe('settling deletions', () => {
     ).toBe(1);
     expect(b.store.has('users/u8/late.pdf')).toBe(false);
     expect(b.store.has('config/pending-purges/u8.json')).toBe(false);
+  });
+
+  it('purges rows again when it settles, and waits if that fails', async () => {
+    const b = new FakeBucket();
+    await markPendingPurge(b as unknown as R2Bucket, 'u10', actor);
+    await settlePendingPurge(b as unknown as R2Bucket, 'u10', t0);
+    const purged: string[] = [];
+    let fail = true;
+    const purgeRows = async (uid: string) => {
+      if (fail) throw new Error('database unreachable');
+      purged.push(uid);
+    };
+    const later = t0 + SETTLE_WINDOW_MS + 1;
+
+    expect(await finishSettledPurges(b as unknown as R2Bucket, later, { purgeRows })).toBe(0);
+    expect(b.store.has('config/pending-purges/u10.json')).toBe(true);
+
+    fail = false;
+    expect(await finishSettledPurges(b as unknown as R2Bucket, later, { purgeRows })).toBe(1);
+    expect(purged).toEqual(['u10']);
+    expect(b.store.has('config/pending-purges/u10.json')).toBe(false);
   });
 
   it('leaves unfinished deletions to the operator', async () => {

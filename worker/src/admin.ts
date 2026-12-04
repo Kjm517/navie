@@ -25,6 +25,7 @@ import {
   markPendingPurge,
   settlePendingPurge,
   markUserDeleted,
+  unmarkUserDeleted,
   sweepUserPrefix,
   removeTeamMember,
   setSubscription,
@@ -236,6 +237,11 @@ export async function handleAdmin(
     // its notes still sit in Postgres. Only `deleted` clears the marker.
     const authDeleted = identity.deleted;
     const authError = identity.error;
+    // The deletion did not take and the account can still sign in: lift the
+    // tombstone, or a live account's uploads are refused for good. Its files
+    // are already gone; the pending marker keeps the deletion visible, and a
+    // retry writes the tombstone again before it sweeps.
+    if (identity.loginStillExists) await unmarkUserDeleted(env.BUCKET, uid);
     // A second sweep of the files, after the identity and rows calls: an
     // upload admitted before the tombstone has had those round trips to land.
     // The marker is then not cleared but left to settle -- the scheduled

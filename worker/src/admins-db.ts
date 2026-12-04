@@ -174,11 +174,22 @@ export async function deleteAuthUserAndData(
   deleted: boolean;
   /** The identity specifically — true even when the row purge then failed. */
   identityDeleted: boolean;
+  /**
+   * Known to still be able to sign in: the delete was refused, or the login
+   * is still in `neon_auth` and the auth API never claimed to delete it.
+   * False when unknown.
+   */
+  loginStillExists?: boolean;
   error?: string;
 }> {
   const identity = await deleteNeonUser(env, targetUid);
   if (!identity.deleted && identity.error) {
-    return { deleted: false, identityDeleted: false, error: identity.error };
+    return {
+      deleted: false,
+      identityDeleted: false,
+      loginStillExists: true,
+      error: identity.error,
+    };
   }
 
   // No error and not deleted means the management API answered 404. On a
@@ -213,6 +224,7 @@ export async function deleteAuthUserAndData(
       return {
         deleted: false,
         identityDeleted: identity.deleted,
+        loginStillExists: !identity.deleted,
         error: identity.deleted
           ? 'The auth API deleted the login, but it is still in neon_auth on NEON_DATABASE_URL. The two point at different branches: check NEON_BRANCH_ID against NEON_DATABASE_URL.'
           : 'The auth API reported no such login, but it is still in neon_auth. Check NEON_PROJECT_ID and NEON_BRANCH_ID.',

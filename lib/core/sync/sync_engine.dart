@@ -799,11 +799,12 @@ class SyncEngine {
       ..._cardsAwaitingDeck,
       for (final r in fetched) r.id: r,
     };
-    // Built apart and swapped in only once every record is handled. Cleared
-    // up front, a write that failed part-way (a full disk, say) dropped the
-    // queued cards with it, and the next incremental pull -- whose window
-    // no longer reaches them -- could not bring them back.
-    final stillWaiting = <String, RemoteRecord>{};
+    // The queue is updated record by record, never rebuilt: a card is added
+    // the moment its deck is found missing and removed only once it has
+    // been handled. A write that fails part-way (a full disk, say) then
+    // leaves every queued card still queued *and* every newly found one
+    // already in -- the next incremental pull, whose window may no longer
+    // reach them, has them either way.
     final touchedDecks = <String>{};
     for (final record in byId.values) {
       if (_malformed(
@@ -818,10 +819,14 @@ class SyncEngine {
           'lapses',
         ],
       )) {
+        _cardsAwaitingDeck.remove(record.id);
         continue;
       }
       final deckId = _stringField(record, 'deckId');
-      if (deckId == null) continue;
+      if (deckId == null) {
+        _cardsAwaitingDeck.remove(record.id);
+        continue;
+      }
 
       // Read, compare and write in one transaction, as for decks: a review
       // answered between the check and the upsert was otherwise overwritten
@@ -890,13 +895,13 @@ class SyncEngine {
         if (local != null) touchedDecks.add(local.deckId);
         return false;
       });
-      if (deckMissing && stillWaiting.length < _maxCardsAwaitingDeck) {
-        stillWaiting[record.id] = record;
+      if (!deckMissing) {
+        _cardsAwaitingDeck.remove(record.id);
+      } else if (_cardsAwaitingDeck.containsKey(record.id) ||
+          _cardsAwaitingDeck.length < _maxCardsAwaitingDeck) {
+        _cardsAwaitingDeck[record.id] = record;
       }
     }
-    _cardsAwaitingDeck
-      ..clear()
-      ..addAll(stillWaiting);
     return touchedDecks;
   }
 
@@ -1480,12 +1485,28 @@ class SyncEngine {
     _emitProgress(0.92, 'Downloading quizzes…');
     await _pullQuizzes(since);
     _emitProgress(0.95, 'Downloading flashcards…');
-    final decksTouched = await _pullFlashcardDecks(since);
-    decksTouched.addAll(await _pullFlashcards(since));
-    await _reconcileCardCounts(decksTouched);
+    // Isolated from the file downloads below. A flashcard fetch or write that
+    // fails still fails the run -- so the cursor does not move past what it
+    // missed -- but only after the downloads have drained: they never
+    // depended on the flashcard tables, and one bad collection held up every
+    // queued PDF for as long as it kept failing.
+    Object? flashcardError;
+    StackTrace? flashcardTrace;
+    try {
+      final decksTouched = await _pullFlashcardDecks(since);
+      decksTouched.addAll(await _pullFlashcards(since));
+      await _reconcileCardCounts(decksTouched);
+    } catch (e, st) {
+      flashcardError = e;
+      flashcardTrace = st;
+    }
     // Last, because it is the slowest and depends on everything above having
     // told us which files this device is missing.
-    return _drainPendingDownloads();
+    final missing = await _drainPendingDownloads();
+    if (flashcardError != null) {
+      Error.throwWithStackTrace(flashcardError, flashcardTrace!);
+    }
+    return missing;
   }
 
   Future<void> _pullUserPrefs(DateTime? since) async {

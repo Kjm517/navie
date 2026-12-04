@@ -259,7 +259,9 @@ export async function listUsers(
   // source -- the R2 index entry and the identity are both gone -- so without
   // this the operator could not find them to retry.
   const byUid = new Map(rows.map((r) => [r.uid, r]));
-  for (const pending of await listPendingPurges(bucket, q)) {
+  // The query as typed, not lowercased: an exact uid is also looked up by
+  // R2 key, and keys are case-sensitive.
+  for (const pending of await listPendingPurges(bucket, query)) {
     const existing = byUid.get(pending.uid);
     if (existing) {
       existing.pendingPurge = true;
@@ -546,6 +548,14 @@ function markerMetadata(marker: PendingPurge): Record<string, string> {
   if (marker.email) meta.email = clip(marker.email);
   if (marker.displayName) meta.displayName = clip(marker.displayName);
   if (marker.settleAfter) meta.settleAfter = marker.settleAfter;
+  // Searches that miss the clipped prefix read the body for these, so a
+  // name is still found by its tail.
+  if (
+    (marker.email?.length ?? 0) > METADATA_FIELD_MAX ||
+    (marker.displayName?.length ?? 0) > METADATA_FIELD_MAX
+  ) {
+    meta.clipped = '1';
+  }
   return meta;
 }
 
@@ -653,6 +663,7 @@ export async function settlePendingPurge(
 export async function finishSettledPurges(
   bucket: R2Bucket,
   now = Date.now(),
+  options: { purgeRows?: (uid: string) => Promise<void> } = {},
 ): Promise<number> {
   let finished = 0;
   let cursor: string | undefined;
@@ -670,6 +681,9 @@ export async function finishSettledPurges(
       if (Number.isNaN(at) || at > now) continue;
       try {
         await sweepUserPrefix(bucket, marker.uid);
+        // Rows written with a token issued before the deletion; see the
+        // cron handler in index.ts.
+        await options.purgeRows?.(marker.uid);
         await bucket.delete(obj.key);
         finished += 1;
       } catch (e) {
@@ -714,7 +728,10 @@ export async function listPendingPurges(
       found.set(marker.uid, marker);
     }
   };
+  // Read with a get each, bounded: markers from before the metadata, and
+  // markers whose clipped metadata missed a search the full body may match.
   const legacyKeys: string[] = [];
+  const clippedKeys: string[] = [];
   let cursor: string | undefined;
   do {
     const page = await bucket.list({
@@ -725,8 +742,20 @@ export async function listPendingPurges(
     });
     for (const obj of page.objects) {
       const marker = markerFromMetadata(obj.customMetadata);
-      if (marker) consider(marker);
-      else if (legacyKeys.length < MAX_PENDING_PURGES_LISTED) legacyKeys.push(obj.key);
+      if (marker) {
+        consider(marker);
+        if (
+          q &&
+          !found.has(marker.uid) &&
+          obj.customMetadata?.clipped === '1' &&
+          needsOperator(marker, now) &&
+          clippedKeys.length < MAX_PENDING_PURGES_LISTED
+        ) {
+          clippedKeys.push(obj.key);
+        }
+      } else if (legacyKeys.length < MAX_PENDING_PURGES_LISTED) {
+        legacyKeys.push(obj.key);
+      }
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
@@ -749,11 +778,25 @@ export async function listPendingPurges(
     for (const marker of batch) if (marker) consider(marker);
   }
 
-  if (exact && !found.has(exact)) {
-    const read = await readMarker(bucket, pendingPurgeKey(exact));
-    if (read && needsOperator(read.marker, now)) found.set(exact, read.marker);
+  const readFull = async (key: string) => (await readMarker(bucket, key))?.marker;
+  for (let i = 0; i < clippedKeys.length; i += PENDING_PURGE_READ_CONCURRENCY) {
+    const batch = await Promise.all(
+      clippedKeys.slice(i, i + PENDING_PURGE_READ_CONCURRENCY).map(readFull),
+    );
+    for (const marker of batch) if (marker) consider(marker);
   }
-  return [...found.values()].slice(0, MAX_PENDING_PURGES_LISTED);
+
+  // An exact uid comes first, so the bound below can never drop it.
+  let exactMatch = exact ? found.get(exact) : undefined;
+  if (exact && !exactMatch) {
+    const read = await readMarker(bucket, pendingPurgeKey(exact));
+    if (read && needsOperator(read.marker, now)) exactMatch = read.marker;
+  }
+  const rest = [...found.values()].filter((m) => m.uid !== exact);
+  return (exactMatch ? [exactMatch, ...rest] : rest).slice(
+    0,
+    MAX_PENDING_PURGES_LISTED,
+  );
 }
 
 const DELETED_USER_PREFIX = 'config/deleted-users/';
@@ -776,6 +819,18 @@ export async function markUserDeleted(
   uid: string,
 ): Promise<void> {
   await bucket.put(deletedUserKey(uid), new Date().toISOString());
+}
+
+/**
+ * Lifts [uid]'s tombstone. Only for a deletion that did not take: the login
+ * still exists, and leaving the tombstone would refuse every upload of a
+ * live account with no supported way back. A retry writes it again.
+ */
+export async function unmarkUserDeleted(
+  bucket: R2Bucket,
+  uid: string,
+): Promise<void> {
+  await bucket.delete(deletedUserKey(uid));
 }
 
 export async function isUserDeleted(

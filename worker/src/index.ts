@@ -15,6 +15,8 @@
 
 import { requireUid } from './auth';
 import { finishSettledPurges, isUserDeleted } from './admin-data';
+import { purgeUserData } from './neon-sql';
+import { MAX_UPLOAD_MS, deadlineStream } from './upload-deadline';
 import { handleAiGenerate, handleAiUsage } from './ai/gateway';
 import { handleAdmin } from './admin';
 import { handleAuthProxy } from './neon-auth-proxy';
@@ -102,7 +104,13 @@ export default {
     ctx: ExecutionContext,
   ): Promise<void> {
     ctx.waitUntil(
-      finishSettledPurges(env.BUCKET).then((n) => {
+      // Rows are purged again too: an access token issued before the
+      // deletion stays valid until it expires (well inside the settle
+      // window), and RLS checks only that the row's owner is the token's
+      // subject -- not that the account still exists.
+      finishSettledPurges(env.BUCKET, Date.now(), {
+        purgeRows: (uid) => purgeUserData(env.NEON_DATABASE_URL, uid),
+      }).then((n) => {
         if (n > 0) console.log(`Finished ${n} settled account deletion(s).`);
       }),
     );
@@ -172,12 +180,30 @@ export default {
 
     switch (route) {
       case 'PUT /file': {
-        await env.BUCKET.put(objectKey, request.body, {
-          httpMetadata: {
-            contentType:
-              request.headers.get('content-type') ?? 'application/octet-stream',
-          },
-        });
+        // A known length is what lets the body pass through the deadline
+        // stream and still reach R2, which needs one for a stream.
+        const length = Number(request.headers.get('content-length'));
+        if (!Number.isInteger(length) || length < 0) {
+          return json({ error: 'Content-Length is required.' }, 411);
+        }
+        // Bounded: an upload admitted before a deletion must not be able to
+        // commit after the deletion's settle window. See upload-deadline.ts.
+        const body = (request.body ?? new Blob([]).stream())
+          .pipeThrough(deadlineStream(Date.now() + MAX_UPLOAD_MS))
+          .pipeThrough(new FixedLengthStream(length));
+        try {
+          await env.BUCKET.put(objectKey, body, {
+            httpMetadata: {
+              contentType:
+                request.headers.get('content-type') ?? 'application/octet-stream',
+            },
+          });
+        } catch (e) {
+          if ((e as Error).name === 'UploadDeadlineExceeded') {
+            return json({ error: (e as Error).message }, 408);
+          }
+          throw e;
+        }
         const undone = await undoIfDeletedMeanwhile();
         if (undone) return undone;
         return json({ ok: true, key: objectKey });

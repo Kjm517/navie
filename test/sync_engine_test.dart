@@ -34,6 +34,9 @@ class MemoryRemoteStore implements RemoteStore {
   /// upload is in flight.
   Future<void> Function(RemoteCollection collection)? beforeUpsert;
 
+  /// Runs before a fetch is answered, to simulate a collection failing.
+  void Function(RemoteCollection collection)? beforeFetch;
+
   /// Counts round trips so a regression back to one-request-per-page shows up
   /// as a number rather than as a slow app.
   int inkRequests = 0;
@@ -52,6 +55,7 @@ class MemoryRemoteStore implements RemoteStore {
     DateTime? since,
     String? parentId,
   }) async {
+    beforeFetch?.call(collection);
     switch (collection) {
       case RemoteCollection.documents:
         return _filter(documents.values, since);
@@ -1205,5 +1209,44 @@ void main() {
         ));
     await sync.syncNow();
     expect(cloud.documents.containsKey('doc-after'), isTrue);
+  });
+
+  test('a queued card survives a pull that fails before it is applied',
+      () async {
+    final then = DateTime.now().subtract(const Duration(hours: 1));
+    cloud.flashcards['card-q'] = RemoteRecord(
+      id: 'card-q',
+      data: const {'deckId': 'deck-q', 'front': 'Q', 'back': 'A'},
+      updatedAt: then,
+    );
+    SyncStatus? last;
+    final sync = SyncEngine(
+      db: deviceB,
+      remote: cloud,
+      uid: 'user-1',
+      onStatus: (s) => last = s,
+    );
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    // The deck arrives, but the card fetch of that run fails.
+    cloud.flashcardDecks['deck-q'] = RemoteRecord(
+      id: 'deck-q',
+      data: const {'title': 'Q'},
+      updatedAt: DateTime.now(),
+    );
+    cloud.beforeFetch = (collection) {
+      if (collection == RemoteCollection.flashcards) {
+        throw StateError('flashcards unavailable');
+      }
+    };
+    await sync.syncNow();
+    expect(last?.phase, SyncPhase.error);
+    expect(await deviceB.select(deviceB.flashcards).get(), isEmpty);
+
+    cloud.beforeFetch = null;
+    await sync.syncNow();
+    final cards = await deviceB.select(deviceB.flashcards).get();
+    expect(cards.map((c) => c.id), ['card-q']);
   });
 }
