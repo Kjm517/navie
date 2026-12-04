@@ -12,6 +12,8 @@ import 'package:notably/core/sync/sync_state.dart';
 import 'package:notably/features/editor/data/stroke_repository.dart';
 import 'package:notably/features/editor/quiz/quiz_history_repository.dart';
 import 'package:notably/features/editor/quiz/quiz_models.dart';
+import 'package:notably/features/flashcards/flashcards_repository.dart';
+import 'package:notably/features/flashcards/srs.dart';
 import 'package:uuid/uuid.dart';
 
 /// In-memory stand-in for Firestore so two engines can share a cloud.
@@ -21,10 +23,19 @@ class MemoryRemoteStore implements RemoteStore {
   final Map<String, RemoteRecord> elements = {};
   final Map<String, RemoteRecord> assets = {};
   final Map<String, RemoteRecord> quizzes = {};
+  final Map<String, RemoteRecord> flashcardDecks = {};
+  final Map<String, RemoteRecord> flashcards = {};
   final Map<String, RemoteRecord> userPrefs = {};
   final Map<String, Uint8List> ink = {};
   final Map<String, String> inkRemoteKeys = {};
   final Map<String, DateTime> inkUpdatedAt = {};
+
+  /// Runs before an upsert is stored, to simulate a write landing while an
+  /// upload is in flight.
+  Future<void> Function(RemoteCollection collection)? beforeUpsert;
+
+  /// Runs before a fetch is answered, to simulate a collection failing.
+  void Function(RemoteCollection collection)? beforeFetch;
 
   /// Counts round trips so a regression back to one-request-per-page shows up
   /// as a number rather than as a slow app.
@@ -44,6 +55,7 @@ class MemoryRemoteStore implements RemoteStore {
     DateTime? since,
     String? parentId,
   }) async {
+    beforeFetch?.call(collection);
     switch (collection) {
       case RemoteCollection.documents:
         return _filter(documents.values, since);
@@ -61,6 +73,10 @@ class MemoryRemoteStore implements RemoteStore {
         return _filter(assets.values, since);
       case RemoteCollection.userPrefs:
         return _filter(userPrefs.values, since);
+      case RemoteCollection.flashcardDecks:
+        return _filter(flashcardDecks.values, since);
+      case RemoteCollection.flashcards:
+        return _filter(flashcards.values, since);
     }
   }
 
@@ -70,6 +86,7 @@ class MemoryRemoteStore implements RemoteStore {
     List<RemoteRecord> records, {
     String? parentId,
   }) async {
+    await beforeUpsert?.call(collection);
     for (final record in records) {
       switch (collection) {
         case RemoteCollection.documents:
@@ -84,6 +101,10 @@ class MemoryRemoteStore implements RemoteStore {
           assets[record.id] = record;
         case RemoteCollection.userPrefs:
           userPrefs[record.id] = record;
+        case RemoteCollection.flashcardDecks:
+          flashcardDecks[record.id] = record;
+        case RemoteCollection.flashcards:
+          flashcards[record.id] = record;
       }
     }
   }
@@ -180,6 +201,10 @@ class MemoryRemoteStore implements RemoteStore {
         return elements[id];
       case RemoteCollection.quizzes:
         return quizzes[id];
+      case RemoteCollection.flashcardDecks:
+        return flashcardDecks[id];
+      case RemoteCollection.flashcards:
+        return flashcards[id];
       case RemoteCollection.assets:
         return assets[id];
       case RemoteCollection.userPrefs:
@@ -927,5 +952,333 @@ void main() {
     expect(prefs, isNotNull);
     expect(prefs!.payload, contains('sticker-1'));
     expect(prefs.payload, contains('5.5'));
+  });
+
+  test('a review answered while its card uploads is not lost', () async {
+    // Signed in, as the study screen is whenever sync runs: the sync claims
+    // unowned decks for this account, and a local-only repository may not
+    // write to them afterwards.
+    final repo = FlashcardsRepository(deviceA, ownerUid: 'user-1');
+    final deckId = await repo.createDeck(
+      title: 'Deck',
+      cards: const [DraftCard(front: 'Q', back: 'A')],
+    );
+    final card = (await repo.cardsIn(deckId)).single;
+
+    // The learner answers "Again" while the first upload of this card is
+    // still in flight.
+    var answered = false;
+    cloud.beforeUpsert = (collection) async {
+      if (collection != RemoteCollection.flashcards || answered) return;
+      answered = true;
+      await repo.recordReview(card, ReviewGrade.again);
+    };
+
+    final sync = engine(deviceA);
+    await sync.syncNow();
+    sync.dispose();
+
+    // Acknowledging the older upload must not clear the newer schedule.
+    final local = (await repo.cardsIn(deckId)).single;
+    expect(local.lapses, 1);
+    expect(local.dirty, isTrue);
+
+    cloud.beforeUpsert = null;
+    final again = engine(deviceA);
+    await again.syncNow();
+    again.dispose();
+    expect(cloud.flashcards[card.id]!.data['lapses'], 1);
+  });
+
+  test("another account's decks never upload under this one", () async {
+    final other = FlashcardsRepository(deviceA, ownerUid: 'user-2');
+    final theirs = await other.createDeck(
+      title: 'Theirs',
+      cards: const [DraftCard(front: 'Q', back: 'A')],
+    );
+    final mine = await FlashcardsRepository(deviceA).createDeck(
+      title: 'Made before sign-in',
+      cards: const [DraftCard(front: 'Q', back: 'A')],
+    );
+
+    final sync = engine(deviceA);
+    await sync.syncNow();
+    sync.dispose();
+
+    expect(cloud.flashcardDecks.keys, contains(mine));
+    expect(cloud.flashcardDecks.keys, isNot(contains(theirs)));
+    expect(
+      cloud.flashcards.values.map((r) => r.data['deckId']),
+      everyElement(mine),
+    );
+  });
+
+  test('a card that arrives before its deck is taken on a later pull',
+      () async {
+    // The card was written an hour ago: older than any incremental window,
+    // so the next pull will not fetch it again -- only the queue keeps it.
+    final then = DateTime.now().subtract(const Duration(hours: 1));
+    cloud.flashcards['card-early'] = RemoteRecord(
+      id: 'card-early',
+      data: const {'deckId': 'deck-late', 'front': 'Q', 'back': 'A'},
+      updatedAt: then,
+    );
+
+    final sync = engine(deviceB);
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+    expect(await deviceB.select(deviceB.flashcards).get(), isEmpty);
+
+    cloud.flashcardDecks['deck-late'] = RemoteRecord(
+      id: 'deck-late',
+      data: const {'title': 'Late'},
+      updatedAt: DateTime.now(),
+    );
+    await sync.syncNow();
+
+    final cards = await deviceB.select(deviceB.flashcards).get();
+    expect(cards.map((c) => c.id), ['card-early']);
+  });
+
+  test("a pulled card is never attached to another account's deck",
+      () async {
+    final theirs = await FlashcardsRepository(deviceB, ownerUid: 'user-2')
+        .createDeck(title: 'Theirs', cards: const []);
+    cloud.flashcards['card-x'] = RemoteRecord(
+      id: 'card-x',
+      data: {'deckId': theirs, 'front': 'Q', 'back': 'A'},
+      updatedAt: DateTime.now(),
+    );
+    cloud.flashcardDecks[theirs] = RemoteRecord(
+      id: theirs,
+      data: const {'title': 'Overwritten'},
+      updatedAt: DateTime.now().add(const Duration(minutes: 1)),
+    );
+
+    final sync = engine(deviceB);
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    final deck = await (deviceB.select(deviceB.flashcardDecks)
+          ..where((d) => d.id.equals(theirs)))
+        .getSingle();
+    expect(deck.ownerUid, 'user-2');
+    expect(deck.title, 'Theirs');
+    expect(await deviceB.select(deviceB.flashcards).get(), isEmpty);
+  });
+
+  test('review times upload in UTC', () async {
+    final repo = FlashcardsRepository(deviceA, ownerUid: 'user-1');
+    final deckId = await repo.createDeck(
+      title: 'Deck',
+      cards: const [DraftCard(front: 'Q', back: 'A')],
+    );
+    await repo.recordReview(
+      (await repo.cardsIn(deckId)).single,
+      ReviewGrade.good,
+    );
+
+    final sync = engine(deviceA);
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    final data = cloud.flashcards.values.single.data;
+    expect(data['dueAt'] as String, endsWith('Z'));
+    expect(data['lastReviewedAt'] as String, endsWith('Z'));
+  });
+
+  test('a deck counts the cards it holds after a merge', () async {
+    final now = DateTime.now();
+    cloud.flashcardDecks['deck-m'] = RemoteRecord(
+      id: 'deck-m',
+      // Each device uploaded "one more than before".
+      data: const {'title': 'Merged', 'cardCount': 2},
+      updatedAt: now,
+    );
+    for (final id in ['c1', 'c2', 'c3']) {
+      cloud.flashcards[id] = RemoteRecord(
+        id: id,
+        data: const {'deckId': 'deck-m', 'front': 'Q', 'back': 'A'},
+        updatedAt: now,
+      );
+    }
+
+    final sync = engine(deviceB);
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    final deck = await (deviceB.select(deviceB.flashcardDecks)
+          ..where((d) => d.id.equals('deck-m')))
+        .getSingle();
+    expect(deck.cardCount, 3);
+    expect(deck.dirty, isFalse);
+  });
+
+  test("a pulled card does not take over another account's cached card",
+      () async {
+    final other = FlashcardsRepository(deviceB, ownerUid: 'user-2');
+    final theirDeck = await other.createDeck(
+      title: 'Theirs',
+      cards: const [DraftCard(front: 'Theirs', back: 'A')],
+    );
+    final theirCard = (await other.cardsIn(theirDeck)).single;
+
+    final now = DateTime.now().add(const Duration(minutes: 1));
+    cloud.flashcardDecks['mine'] = RemoteRecord(
+      id: 'mine',
+      data: const {'title': 'Mine'},
+      updatedAt: now,
+    );
+    cloud.flashcards[theirCard.id] = RemoteRecord(
+      id: theirCard.id,
+      data: const {'deckId': 'mine', 'front': 'Replaced', 'back': 'B'},
+      updatedAt: now,
+    );
+
+    final sync = engine(deviceB);
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    final card = (await other.cardsIn(theirDeck)).single;
+    expect(card.front, 'Theirs');
+    expect(card.deckId, theirDeck);
+  });
+
+  test('a malformed flashcard row is skipped, not fatal to the sync',
+      () async {
+    final now = DateTime.now();
+    cloud.flashcardDecks['deck-ok'] = RemoteRecord(
+      id: 'deck-ok',
+      data: const {'title': 'Fine'},
+      updatedAt: now,
+    );
+    cloud.flashcardDecks['deck-bad'] = RemoteRecord(
+      id: 'deck-bad',
+      data: const {'title': 42},
+      updatedAt: now,
+    );
+    cloud.flashcards['card-bad'] = RemoteRecord(
+      id: 'card-bad',
+      data: const {'deckId': 'deck-ok', 'front': 'Q', 'back': 'A', 'ease': 'x'},
+      updatedAt: now,
+    );
+    cloud.flashcards['card-ok'] = RemoteRecord(
+      id: 'card-ok',
+      data: const {'deckId': 'deck-ok', 'front': 'Q', 'back': 'A'},
+      updatedAt: now,
+    );
+
+    SyncStatus? last;
+    final sync = SyncEngine(
+      db: deviceB,
+      remote: cloud,
+      uid: 'user-1',
+      onStatus: (s) => last = s,
+    );
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    expect(last?.phase, isNot(SyncPhase.error));
+    final decks = await deviceB.select(deviceB.flashcardDecks).get();
+    expect(decks.map((d) => d.id), ['deck-ok']);
+    final cards = await deviceB.select(deviceB.flashcards).get();
+    expect(cards.map((c) => c.id), ['card-ok']);
+  });
+
+  test('a connectivity check that throws does not wedge later syncs',
+      () async {
+    var calls = 0;
+    final sync = SyncEngine(
+      db: deviceA,
+      remote: cloud,
+      uid: 'user-1',
+      isOnline: () async {
+        calls += 1;
+        if (calls == 1) throw StateError('platform channel failed');
+        return true;
+      },
+    );
+    addTearDown(sync.dispose);
+
+    await expectLater(sync.syncNow(), throwsStateError);
+    await deviceA.into(deviceA.documents).insert(DocumentsCompanion.insert(
+          id: 'doc-after',
+          type: DocumentType.notebook,
+          title: const Value('after'),
+          ownerUid: const Value('user-1'),
+        ));
+    await sync.syncNow();
+    expect(cloud.documents.containsKey('doc-after'), isTrue);
+  });
+
+  test('a queued card survives a pull that fails before it is applied',
+      () async {
+    final then = DateTime.now().subtract(const Duration(hours: 1));
+    cloud.flashcards['card-q'] = RemoteRecord(
+      id: 'card-q',
+      data: const {'deckId': 'deck-q', 'front': 'Q', 'back': 'A'},
+      updatedAt: then,
+    );
+    SyncStatus? last;
+    final sync = SyncEngine(
+      db: deviceB,
+      remote: cloud,
+      uid: 'user-1',
+      onStatus: (s) => last = s,
+    );
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    // The deck arrives, but the card fetch of that run fails.
+    cloud.flashcardDecks['deck-q'] = RemoteRecord(
+      id: 'deck-q',
+      data: const {'title': 'Q'},
+      updatedAt: DateTime.now(),
+    );
+    cloud.beforeFetch = (collection) {
+      if (collection == RemoteCollection.flashcards) {
+        throw StateError('flashcards unavailable');
+      }
+    };
+    await sync.syncNow();
+    expect(last?.phase, SyncPhase.error);
+    expect(await deviceB.select(deviceB.flashcards).get(), isEmpty);
+
+    cloud.beforeFetch = null;
+    await sync.syncNow();
+    final cards = await deviceB.select(deviceB.flashcards).get();
+    expect(cards.map((c) => c.id), ['card-q']);
+  });
+
+  test('a card dropped from a full retry queue comes back by a full pull',
+      () async {
+    final then = DateTime.now().subtract(const Duration(hours: 1));
+    for (final id in ['card-1', 'card-2']) {
+      cloud.flashcards[id] = RemoteRecord(
+        id: id,
+        data: const {'deckId': 'deck-late', 'front': 'Q', 'back': 'A'},
+        updatedAt: then,
+      );
+    }
+    final sync = SyncEngine(
+      db: deviceB,
+      remote: cloud,
+      uid: 'user-1',
+      maxCardsAwaitingDeck: 1,
+    );
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    cloud.flashcardDecks['deck-late'] = RemoteRecord(
+      id: 'deck-late',
+      data: const {'title': 'Late'},
+      updatedAt: DateTime.now(),
+    );
+    // Incremental: neither card is in its window. One was queued; the other
+    // could not be, and only the full pull this run makes brings it back.
+    await sync.syncNow();
+
+    final cards = await deviceB.select(deviceB.flashcards).get();
+    expect(cards.map((c) => c.id).toSet(), {'card-1', 'card-2'});
   });
 }

@@ -21,10 +21,13 @@
  *   POST /auth/sign-in        {email, password}         -> Session
  *   POST /auth/refresh        {session_token}           -> Session
  *   POST /auth/sign-out       {session_token}           -> {ok:true}
- *   POST /auth/password-reset {email, redirect?}        -> {ok:true}
+ *   POST /auth/password-reset {email}                   -> {ok:true}
+ *   GET  /auth/reset?token=…                            -> HTML form
+ *   POST /auth/reset          (form) token, password    -> HTML result
  *   POST /auth/google/start   {redirect, challenge}     -> {url}
  *   POST /auth/exchange       {code, verifier}         -> Session
- *   GET  /auth/google/finish?state=…                    -> 302, tokens in #fragment
+ *   GET  /auth/google/go?flow=…                         -> sets flow cookie, 302 to Google
+ *   GET  /auth/google/finish?flow=…                     -> 302, one-time code in #fragment
  *
  * `Session` is `{access_token, expires_at, session_token, user}`. The app keeps
  * `session_token` (long-lived, opaque) and re-requests `access_token` (short,
@@ -101,11 +104,17 @@ export async function handleAuthProxy(
     case 'POST /auth/sign-out':
       return signOut(request, base);
     case 'POST /auth/password-reset':
-      return passwordReset(request, base, env);
+      return passwordReset(request, base, url);
+    case 'GET /auth/reset':
+      return resetPage(url);
+    case 'POST /auth/reset':
+      return resetSubmit(request, base);
     case 'POST /auth/exchange':
       return exchange(request, base, env);
     case 'POST /auth/google/start':
       return googleStart(request, base, env, url);
+    case 'GET /auth/google/go':
+      return googleGo(env, url);
     case 'GET /auth/google/finish':
       return googleFinish(request, base, env, url);
     default:
@@ -191,16 +200,19 @@ async function signOut(request: Request, base: string): Promise<Response> {
 async function passwordReset(
   request: Request,
   base: string,
-  env: AuthProxyEnv,
+  url: URL,
 ): Promise<Response> {
   const body = await readJson(request);
   const email = String(body.email ?? '').trim().toLowerCase();
   if (!email) return json({ error: 'email is required.' }, 400);
 
-  const redirect = String(body.redirect ?? '').trim();
-  const redirectTo = redirect && isAllowedRedirect(redirect, env)
-    ? redirect
-    : undefined;
+  // Always this Worker's own reset page, whatever the client asks for. The
+  // app used to pass its OAuth redirect here, and nothing at that address
+  // could take a new password: users got the email and could not finish.
+  // A page served from here works on whichever device opens the email --
+  // which is often not the one that asked -- and leaves no client-chosen
+  // destination for a reset token to be sent to.
+  const redirectTo = new URL('/auth/reset', url.origin).toString();
 
   const res = await fetch(`${base}/request-password-reset`, {
     method: 'POST',
@@ -217,6 +229,155 @@ async function passwordReset(
     );
   }
   return json({ ok: true });
+}
+
+// ---- Password reset page ---------------------------------------------------
+
+/** Better Auth's default minimum; checked here too so the page can say so. */
+const MIN_PASSWORD_LENGTH = 8;
+
+/**
+ * Where the reset email lands. Better Auth verifies the emailed link, then
+ * redirects here with `?token=` -- or `?error=INVALID_TOKEN` for a stale one.
+ */
+export function resetPage(url: URL): Response {
+  const token = url.searchParams.get('token') ?? '';
+  if (url.searchParams.get('error') || !token) {
+    return resetHtml(
+      'This reset link has expired',
+      '<p>Reset links work once and only for a short while. Request a new '
+        + 'one from the sign-in screen in Notably.</p>',
+      400,
+    );
+  }
+  return resetHtml('Choose a new password', resetForm(token));
+}
+
+export async function resetSubmit(
+  request: Request,
+  base: string,
+): Promise<Response> {
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return resetHtml('Something went wrong', '<p>Open the link from your email again.</p>', 400);
+  }
+  const token = String(form.get('token') ?? '');
+  const password = String(form.get('password') ?? '');
+  const confirm = String(form.get('confirm') ?? '');
+
+  if (!token) {
+    return resetHtml('This reset link has expired', '<p>Request a new one from Notably.</p>', 400);
+  }
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return resetHtml(
+      'Choose a new password',
+      `<p class="error">Use at least ${MIN_PASSWORD_LENGTH} characters.</p>${resetForm(token)}`,
+      400,
+    );
+  }
+  if (password !== confirm) {
+    return resetHtml(
+      'Choose a new password',
+      `<p class="error">The two passwords did not match.</p>${resetForm(token)}`,
+      400,
+    );
+  }
+
+  const retry = () =>
+    resetHtml(
+      'Choose a new password',
+      '<p class="error">Notably could not be reached, so your password was not '
+        + 'changed. Your link still works &mdash; try again.</p>'
+        + resetForm(token),
+      503,
+    );
+
+  let res: Response;
+  try {
+    res = await fetch(`${base}/reset-password`, {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({ newPassword: password, token }),
+    });
+  } catch (e) {
+    console.error('reset-password upstream unreachable:', e);
+    return retry();
+  }
+  if (!res.ok) {
+    const text = await res.text();
+    console.error(`reset-password upstream returned ${res.status}:`, text);
+    // Only a rejection of the token itself means the link is spent. A 5xx or
+    // a rate limit is temporary, and telling the user their link expired sent
+    // them back to request another for no reason.
+    let code = '';
+    try {
+      code = String((JSON.parse(text) as { code?: unknown }).code ?? '');
+    } catch {
+      // Not JSON: decided by status alone.
+    }
+    const tokenRejected = code === 'INVALID_TOKEN'
+      || (res.status >= 400 && res.status < 500 && res.status !== 429);
+    if (!tokenRejected) return retry();
+    return resetHtml(
+      'This reset link has expired',
+      '<p>Your password was not changed. Request a new link from the sign-in '
+        + 'screen in Notably.</p>',
+      400,
+    );
+  }
+  return resetHtml(
+    'Password changed',
+    '<p>You can now sign in to Notably with your new password.</p>',
+  );
+}
+
+function resetForm(token: string): string {
+  return `<form method="post" action="/auth/reset">
+  <input type="hidden" name="token" value="${escapeHtml(token)}">
+  <label>New password<input type="password" name="password" autocomplete="new-password" minlength="${MIN_PASSWORD_LENGTH}" required autofocus></label>
+  <label>Confirm<input type="password" name="confirm" autocomplete="new-password" minlength="${MIN_PASSWORD_LENGTH}" required></label>
+  <button type="submit">Change password</button>
+</form>`;
+}
+
+function resetHtml(title: string, body: string, status = 200): Response {
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>${escapeHtml(title)} - Notably</title>
+<style>
+body{font:16px/1.5 system-ui,sans-serif;max-width:26rem;margin:12vh auto;padding:0 1.25rem;color:#1d1d1f;background:#f6f6f4}
+h1{font-size:1.35rem;margin:0 0 1rem}label{display:block;margin:.9rem 0 0;font-size:.9rem;color:#555}
+input[type=password]{display:block;width:100%;box-sizing:border-box;margin-top:.3rem;padding:.65rem .75rem;font:inherit;border:1px solid #ccc;border-radius:12px;background:#fff}
+button{margin-top:1.25rem;width:100%;padding:.75rem;font:inherit;font-weight:600;border:0;border-radius:12px;background:#4f46e5;color:#fff}
+.error{color:#b42318}
+</style></head>
+<body><h1>${escapeHtml(title)}</h1>${body}</body></html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      // The token is in this page's URL: never cache it, never leak it in a
+      // Referer, never let another site frame the form.
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Frame-Options': 'DENY',
+      'Content-Security-Policy':
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    },
+  });
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 // ---- Google ----------------------------------------------------------------
@@ -249,9 +410,12 @@ async function googleStart(
   const challenge = String(body.challenge ?? '').trim().slice(0, 128);
   if (!challenge) return json({ error: 'challenge is required.' }, 400);
 
+  // The finish URL names a flow, not a challenge: the challenge and redirect
+  // are recorded here and read back at finish, so nothing on the callback URL
+  // can change what the minted code is bound to or where it is sent.
+  const flowId = randomId();
   const finish = new URL('/auth/google/finish', url.origin);
-  finish.searchParams.set('redirect', redirect);
-  finish.searchParams.set('challenge', challenge);
+  finish.searchParams.set('flow', flowId);
 
   const res = await fetch(`${base}/sign-in/social`, {
     method: 'POST',
@@ -273,7 +437,125 @@ async function googleStart(
       502,
     );
   }
-  return json({ url: payload.url });
+
+  await putFlow(env.BUCKET, flowId, {
+    ch: challenge,
+    redirect,
+    provider: payload.url,
+    exp: Math.floor(Date.now() / 1000) + FLOW_TTL_SECONDS,
+  });
+
+  // The app opens this, not Google directly: /go sets the cookie that ties
+  // the flow to the browser that runs it, then forwards to Google.
+  const go = new URL('/auth/google/go', url.origin);
+  go.searchParams.set('flow', flowId);
+  return json({ url: go.toString() });
+}
+
+/**
+ * Binds a flow to the browser that will run it, then forwards to Google.
+ *
+ * Without this, /finish minted a code for whatever challenge and session it
+ * was handed: anyone could start a flow, then send a signed-in victim to its
+ * finish URL and get a code for the victim's session bound to *their* own
+ * verifier. The cookie set here exists only in the browser that opened this
+ * flow, so that finish URL fails in anyone else's.
+ */
+async function googleGo(env: AuthProxyEnv, url: URL): Promise<Response> {
+  const flowId = url.searchParams.get('flow') ?? '';
+  const flow = await readFlow(env.BUCKET, flowId);
+  if (!flow || flow.exp * 1000 < Date.now()) {
+    return json({ error: 'That sign-in has expired. Start again from the app.' }, 400);
+  }
+  return new Response(null, {
+    status: 302,
+    headers: {
+      // Only ever a URL this Worker got back from Better Auth for this flow.
+      Location: flow.provider,
+      'Set-Cookie': flowCookie(flowId, FLOW_TTL_SECONDS),
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+    },
+  });
+}
+
+interface FlowRecord {
+  /** PKCE challenge the minted code will be bound to. */
+  ch: string;
+  /** Already checked against the allowlist when the flow started. */
+  redirect: string;
+  /** The provider URL /go forwards to. */
+  provider: string;
+  /** Unix seconds. */
+  exp: number;
+}
+
+/** Ten minutes: a Google consent screen, a password, maybe a 2FA prompt. */
+const FLOW_TTL_SECONDS = 600;
+const FLOW_PREFIX = 'auth/flows/';
+const CLAIM_PREFIX = 'auth/claims/';
+const FLOW_COOKIE = '__Host-notably_flow';
+
+async function flowKey(flowId: string): Promise<string> {
+  return FLOW_PREFIX + (await sha256Base64Url(`flow:${flowId}`));
+}
+
+async function putFlow(
+  bucket: R2Bucket,
+  flowId: string,
+  flow: FlowRecord,
+): Promise<void> {
+  await bucket.put(await flowKey(flowId), JSON.stringify(flow));
+}
+
+async function readFlow(
+  bucket: R2Bucket,
+  flowId: string,
+): Promise<FlowRecord | null> {
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(flowId)) return null;
+  const object = await bucket.get(await flowKey(flowId));
+  if (!object) return null;
+  try {
+    const flow = JSON.parse(await object.text()) as FlowRecord;
+    if (!flow.ch || !flow.redirect || !flow.provider || typeof flow.exp !== 'number') {
+      return null;
+    }
+    return flow;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Atomically marks [name] as used. True for exactly one caller.
+ *
+ * R2 evaluates `If-None-Match: *` as part of the write that commits, so two
+ * concurrent claims cannot both succeed. This is what makes codes and flows
+ * single-use; reading and then deleting could not, because two requests can
+ * both read before either deletes.
+ */
+export async function claimOnce(bucket: R2Bucket, name: string): Promise<boolean> {
+  const written = await bucket.put(CLAIM_PREFIX + name, '', {
+    onlyIf: new Headers({ 'If-None-Match': '*' }),
+  });
+  return written !== null;
+}
+
+function flowCookie(flowId: string, maxAge: number): string {
+  return `${FLOW_COOKIE}=${flowId}; Max-Age=${maxAge}; Path=/; Secure; HttpOnly; SameSite=Lax`;
+}
+
+function flowIdFromCookie(request: Request): string | null {
+  const cookie = request.headers.get('Cookie') ?? '';
+  const match = cookie.match(new RegExp(`${escapeRegExp(FLOW_COOKIE)}=([A-Za-z0-9_-]+)`));
+  return match?.[1] ?? null;
+}
+
+function sameString(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }
 
 /**
@@ -289,18 +571,28 @@ async function googleFinish(
   env: AuthProxyEnv,
   url: URL,
 ): Promise<Response> {
-  const redirect = url.searchParams.get('redirect') ?? '';
-  if (!redirect || !isAllowedRedirect(redirect, env)) {
-    return json({ error: 'That redirect is not allowed.' }, 400);
+  const flowId = url.searchParams.get('flow') ?? '';
+  const flow = await readFlow(env.BUCKET, flowId);
+  // Re-checked: the allowlist can have changed since the flow started.
+  if (!flow || !isAllowedRedirect(flow.redirect, env)) {
+    return json({ error: 'That sign-in is not valid. Start again from the app.' }, 400);
+  }
+  const redirect = flow.redirect;
+  if (flow.exp * 1000 < Date.now()) {
+    return redirectWithFragment(redirect, { error: 'expired' });
   }
 
-  const challenge = url.searchParams.get('challenge') ?? '';
-  if (!challenge) {
-    // Fail closed. The alternative is the old behaviour -- a reusable session
-    // token in a URL fragment -- and a misconfigured client must not quietly
-    // downgrade to it.
-    return redirectWithFragment(redirect, { error: 'exchange_unavailable' });
+  // The browser finishing the flow must be the one /go started it in.
+  const cookieFlow = flowIdFromCookie(request);
+  if (!cookieFlow || !sameString(cookieFlow, flowId)) {
+    return redirectWithFragment(redirect, { error: 'wrong_browser' });
   }
+
+  // One code per flow, however many times this URL is loaded.
+  if (!(await claimOnce(env.BUCKET, `flow-${await sha256Base64Url(flowId)}`))) {
+    return redirectWithFragment(redirect, { error: 'expired' });
+  }
+  await env.BUCKET.delete(await flowKey(flowId));
 
   const sessionToken = sessionTokenFromRequest(request);
   if (!sessionToken) {
@@ -317,7 +609,7 @@ async function googleFinish(
   // has; the previous version put a reusable session_token here, which
   // anyone who saw the URL could replay against /auth/refresh.
   return redirectWithFragment(redirect, {
-    code: await issueCode(env.BUCKET, sessionToken, challenge),
+    code: await issueCode(env.BUCKET, sessionToken, flow.ch),
   });
 }
 
@@ -328,7 +620,12 @@ function redirectWithFragment(
   const fragment = new URLSearchParams(params).toString();
   return new Response(null, {
     status: 302,
-    headers: { Location: `${redirect}#${fragment}` },
+    headers: {
+      Location: `${redirect}#${fragment}`,
+      // The flow is over either way; do not leave its cookie behind.
+      'Set-Cookie': flowCookie('', 0),
+      'Cache-Control': 'no-store',
+    },
   });
 }
 
@@ -357,14 +654,17 @@ async function exchange(
     return json({ error: 'code and verifier are required.' }, 400);
   }
 
-  const claims = await consumeCode(env.BUCKET, code);
-  if (!claims) return json({ error: 'That sign-in code is not valid.' }, 400);
-  if (claims.exp * 1000 < Date.now()) {
-    return json({ error: 'That sign-in code has expired.' }, 400);
+  const redeemed = await redeemCode(env.BUCKET, code, verifier);
+  if (!redeemed.ok) {
+    const message = {
+      invalid: 'That sign-in code is not valid.',
+      expired: 'That sign-in code has expired.',
+      wrong_device: 'That sign-in code is not for this device.',
+      used: 'That sign-in code has already been used.',
+    }[redeemed.reason];
+    return json({ error: message }, 400);
   }
-  if ((await sha256Base64Url(verifier)) !== claims.ch) {
-    return json({ error: 'That sign-in code is not for this device.' }, 400);
-  }
+  const claims = redeemed.claims;
 
   const resolved = await resolveJwt(base, claims.st);
   if (!resolved) return json({ error: 'Session is no longer valid.' }, 401);
@@ -396,7 +696,7 @@ const CODE_PREFIX = 'auth/codes/';
  * for it, can find the record or read it.
  *
  * Abandoned codes (a flow started and never finished) are not deleted here;
- * an R2 lifecycle rule on `auth/codes/` expires them. See wrangler.toml. Being
+ * an R2 lifecycle rule on `auth/` expires them. See wrangler.toml. Being
  * ciphertext, a leftover record is still worthless without its id.
  */
 export async function issueCode(
@@ -427,29 +727,36 @@ export async function issueCode(
   return id;
 }
 
+export type Redemption =
+  | { ok: true; claims: CodeClaims }
+  | { ok: false; reason: 'invalid' | 'expired' | 'wrong_device' | 'used' };
+
 /**
- * Reads a code and deletes it, whether or not the caller goes on to prove
- * the verifier.
+ * Redeems a code for the caller holding its verifier -- once.
  *
- * Deleted first, so a failed redemption burns the code rather than leaving
- * it for another attempt. R2 has no compare-and-delete, so two redemptions
- * racing inside the same millisecond could both read it; both would still
- * need the verifier, and the window is far smaller than the one left by a
- * code that was never consumed at all.
+ * The verifier is checked *before* anything is consumed. Deleting first let
+ * anyone who glimpsed a code burn it without the verifier, and the real app
+ * then got "invalid code" and had to start over. A failed proof now leaves
+ * the record exactly as it was.
+ *
+ * The redemption itself is an atomic create-once claim, not read-then-delete:
+ * two requests with the right verifier could both read the record before
+ * either deleted it, and both left with credentials.
  */
-export async function consumeCode(
+export async function redeemCode(
   bucket: R2Bucket,
   id: string,
-): Promise<CodeClaims | null> {
+  verifier: string,
+): Promise<Redemption> {
   // The id arrives from a URL. It no longer forms the key directly, but a
   // shape check is still the cheapest way to turn garbage away.
-  if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return null;
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return { ok: false, reason: 'invalid' };
 
   const { objectKey, cipherKey } = await codeKeys(id);
   const object = await bucket.get(objectKey);
-  if (!object) return null;
-  await bucket.delete(objectKey);
+  if (!object) return { ok: false, reason: 'invalid' };
 
+  let claims: CodeClaims;
   try {
     const blob = base64UrlToBytes(await object.text());
     const plain = await crypto.subtle.decrypt(
@@ -457,14 +764,25 @@ export async function consumeCode(
       cipherKey,
       blob.slice(12),
     );
-    const claims = JSON.parse(new TextDecoder().decode(plain)) as CodeClaims;
+    claims = JSON.parse(new TextDecoder().decode(plain)) as CodeClaims;
     if (!claims.st || !claims.ch || typeof claims.exp !== 'number') {
-      return null;
+      return { ok: false, reason: 'invalid' };
     }
-    return claims;
   } catch {
-    return null;
+    return { ok: false, reason: 'invalid' };
   }
+
+  if (claims.exp * 1000 < Date.now()) return { ok: false, reason: 'expired' };
+  if (!sameString(await sha256Base64Url(verifier), claims.ch)) {
+    return { ok: false, reason: 'wrong_device' };
+  }
+
+  // Named by the same hash as the record, so the claim reveals nothing either.
+  if (!(await claimOnce(bucket, `code-${objectKey.slice(CODE_PREFIX.length)}`))) {
+    return { ok: false, reason: 'used' };
+  }
+  await bucket.delete(objectKey);
+  return { ok: true, claims };
 }
 
 /** Object name and cipher key for a code, both derived from the id alone. */
@@ -587,7 +905,14 @@ export function isAllowedRedirect(
     if (allow.hostname.toLowerCase() !== target.hostname.toLowerCase()) {
       continue;
     }
-    if (allow.port !== '' && allow.port !== target.port) continue;
+    // `new URL('https://x:443').port` is '' -- the parser drops a default
+    // port -- so an entry that *names* 443 looked like a wildcard. Read
+    // whether the entry spelled a port from the raw text, and when it did,
+    // compare effective ports. An entry with no port stays a wildcard, which
+    // the localhost dev flow relies on.
+    if (entryNamesPort(raw)) {
+      if (effectivePort(allow) !== effectivePort(target)) continue;
+    }
 
     const prefix = allow.pathname.replace(/\/+$/, '');
     if (prefix !== '') {
@@ -598,6 +923,17 @@ export function isAllowedRedirect(
     return true;
   }
   return false;
+}
+
+function entryNamesPort(raw: string): boolean {
+  return /^[a-z][a-z0-9+.-]*:\/\/(\[[^\]]*\]|[^/?#@:]*):\d+(?:[/?#]|$)/i.test(raw);
+}
+
+function effectivePort(u: URL): string {
+  if (u.port !== '') return u.port;
+  if (u.protocol === 'https:') return '443';
+  if (u.protocol === 'http:') return '80';
+  return '';
 }
 
 // ---- The one undocumented bit ----------------------------------------------
@@ -735,11 +1071,17 @@ export function looksLikeJwt(value: unknown): value is string {
   if (parts.length !== 3) return false;
   if (parts.some((p) => p.length === 0)) return false;
   try {
-    const b64 = parts[0].replace(/-/g, '+').replace(/_/g, '/');
-    const header = JSON.parse(
-      atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)),
-    ) as { alg?: unknown };
-    return typeof header.alg === 'string';
+    const decode = (part: string): unknown => {
+      const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+      return JSON.parse(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)));
+    };
+    const header = decode(parts[0]) as { alg?: unknown } | null;
+    if (!header || typeof header.alg !== 'string') return false;
+    // The payload too. A readable header over a corrupt payload passed, won
+    // over a valid body token because the header source is tried first, and
+    // produced a session the Data API rejected on every call.
+    const claims = decode(parts[1]);
+    return typeof claims === 'object' && claims !== null && !Array.isArray(claims);
   } catch {
     return false;
   }

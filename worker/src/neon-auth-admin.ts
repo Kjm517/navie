@@ -42,6 +42,83 @@ export interface NeonAuthAdminEnv {
 
 const NEON_API_ROOT = 'https://console.neon.tech/api/v2';
 
+/**
+ * The Neon compute endpoint id a connection string points at: the first
+ * label of its host, without the `-pooler` suffix the pooled form adds
+ * (`ep-cool-darkness-123456-pooler.us-east-2.aws.neon.tech` ->
+ * `ep-cool-darkness-123456`). Null when the URL is not a Neon one.
+ */
+export function endpointIdFromDatabaseUrl(databaseUrl: string | undefined): string | null {
+  let host: string;
+  try {
+    host = new URL((databaseUrl ?? '').trim()).hostname;
+  } catch {
+    return null;
+  }
+  const label = host.split('.')[0] ?? '';
+  if (!label.startsWith('ep-')) return null;
+  return label.replace(/-pooler$/, '');
+}
+
+const verifiedOwnerBranches = new Set<string>();
+
+/**
+ * Confirms NEON_DATABASE_URL points at a compute endpoint of NEON_BRANCH_ID.
+ *
+ * Account deletion removes the identity through the management API (which
+ * names a branch) and the rows through the owner connection (which names an
+ * endpoint). Configured against different branches, the identity went from
+ * the live branch while the purge ran -- and succeeded, finding nothing --
+ * on another, and the live notes stayed. Checking the login's absence on the
+ * owner connection could not catch that either: a branch that never had the
+ * login reports it absent. The endpoint list is the one place both settings
+ * meet. Remembered per isolate once confirmed.
+ */
+export async function verifyOwnerConnectionBranch(
+  env: NeonAuthAdminEnv,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const project = sanitizeSecret(env.NEON_PROJECT_ID);
+  const branch = sanitizeSecret(env.NEON_BRANCH_ID);
+  const endpointId = endpointIdFromDatabaseUrl(env.NEON_DATABASE_URL);
+  const cacheKey = `${project}|${branch}|${endpointId}`;
+  if (verifiedOwnerBranches.has(cacheKey)) return { ok: true };
+  if (!endpointId) {
+    return {
+      ok: false,
+      error:
+        'NEON_DATABASE_URL is not a Neon connection string, so it cannot be matched to NEON_BRANCH_ID. Nothing was deleted.',
+    };
+  }
+  let ids: string[];
+  try {
+    const res = await fetch(
+      `${NEON_API_ROOT}/projects/${encodeURIComponent(project)}/branches/${encodeURIComponent(branch)}/endpoints`,
+      { headers: managementHeaders(env) },
+    );
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: `Could not list NEON_BRANCH_ID's endpoints (${res.status}) to confirm NEON_DATABASE_URL points at it. Nothing was deleted.`,
+      };
+    }
+    const body = (await res.json()) as { endpoints?: Array<{ id?: string }> };
+    ids = (body.endpoints ?? []).map((e) => e.id ?? '');
+  } catch (e) {
+    return {
+      ok: false,
+      error: `Could not reach the Neon API to confirm the database branch: ${(e as Error).message}. Nothing was deleted.`,
+    };
+  }
+  if (!ids.includes(endpointId)) {
+    return {
+      ok: false,
+      error: `NEON_DATABASE_URL points at endpoint ${endpointId}, which is not on NEON_BRANCH_ID. Deleting would remove the login from one branch and the data from another. Nothing was deleted.`,
+    };
+  }
+  verifiedOwnerBranches.add(cacheKey);
+  return { ok: true };
+}
+
 /** Strip quotes / `Bearer ` that make wrangler secrets look like invalid keys. */
 export function sanitizeSecret(raw: string | undefined): string {
   return (raw ?? '')

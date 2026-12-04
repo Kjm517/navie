@@ -81,6 +81,8 @@ class NeonStore implements RemoteStore {
         RemoteCollection.assets => 'assets',
         RemoteCollection.quizzes => 'quizzes',
         RemoteCollection.userPrefs => 'user_prefs',
+        RemoteCollection.flashcardDecks => 'flashcard_decks',
+        RemoteCollection.flashcards => 'flashcards',
       };
 
   /// PostgREST's default max-rows is 1000. A textbook PDF is routinely past

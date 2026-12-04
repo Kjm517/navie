@@ -14,6 +14,9 @@
  */
 
 import { requireUid } from './auth';
+import { finishSettledPurges, isUserDeleted } from './admin-data';
+import { purgeUserData } from './neon-sql';
+import { MAX_UPLOAD_MS, deadlineStream } from './upload-deadline';
 import { handleAiGenerate, handleAiUsage } from './ai/gateway';
 import { handleAdmin } from './admin';
 import { handleAuthProxy } from './neon-auth-proxy';
@@ -91,6 +94,28 @@ const CORS_HEADERS: Record<string, string> = {
 };
 
 export default {
+  /**
+   * Cron (see `[triggers]` in wrangler.toml): finishes account deletions
+   * whose settle window has passed. See `settlePendingPurge`.
+   */
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    ctx.waitUntil(
+      // Rows are purged again too: an access token issued before the
+      // deletion stays valid until it expires (well inside the settle
+      // window), and RLS checks only that the row's owner is the token's
+      // subject -- not that the account still exists.
+      finishSettledPurges(env.BUCKET, Date.now(), {
+        purgeRows: (uid) => purgeUserData(env.NEON_DATABASE_URL, uid),
+      }).then((n) => {
+        if (n > 0) console.log(`Finished ${n} settled account deletion(s).`);
+      }),
+    );
+  },
+
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -138,15 +163,49 @@ export default {
     // Hard scoping: a token for one user can only ever touch that user's
     // prefix, whatever key string they send.
     const objectKey = `users/${uid}/${stripLeadingSlashes(key)}`;
+    const route = `${request.method} ${url.pathname}`;
 
-    switch (`${request.method} ${url.pathname}`) {
+    // A deleted account's token stays valid until it expires, and the purge
+    // only removes what it lists. Writes are refused once the tombstone is
+    // down, and a write that raced it is undone after the fact (see
+    // `markUserDeleted`), so nothing lands under a prefix nobody will clean.
+    if (WRITE_ROUTES.has(route) && (await isUserDeleted(env.BUCKET, uid))) {
+      return json({ error: 'This account has been deleted.' }, 410);
+    }
+    const undoIfDeletedMeanwhile = async (): Promise<Response | null> => {
+      if (!(await isUserDeleted(env.BUCKET, uid))) return null;
+      await env.BUCKET.delete(objectKey);
+      return json({ error: 'This account has been deleted.' }, 410);
+    };
+
+    switch (route) {
       case 'PUT /file': {
-        await env.BUCKET.put(objectKey, request.body, {
-          httpMetadata: {
-            contentType:
-              request.headers.get('content-type') ?? 'application/octet-stream',
-          },
-        });
+        // A known length is what lets the body pass through the deadline
+        // stream and still reach R2, which needs one for a stream.
+        const length = Number(request.headers.get('content-length'));
+        if (!Number.isInteger(length) || length < 0) {
+          return json({ error: 'Content-Length is required.' }, 411);
+        }
+        // Bounded: an upload admitted before a deletion must not be able to
+        // commit after the deletion's settle window. See upload-deadline.ts.
+        const body = (request.body ?? new Blob([]).stream())
+          .pipeThrough(deadlineStream(Date.now() + MAX_UPLOAD_MS))
+          .pipeThrough(new FixedLengthStream(length));
+        try {
+          await env.BUCKET.put(objectKey, body, {
+            httpMetadata: {
+              contentType:
+                request.headers.get('content-type') ?? 'application/octet-stream',
+            },
+          });
+        } catch (e) {
+          if ((e as Error).name === 'UploadDeadlineExceeded') {
+            return json({ error: (e as Error).message }, 408);
+          }
+          throw e;
+        }
+        const undone = await undoIfDeletedMeanwhile();
+        if (undone) return undone;
         return json({ ok: true, key: objectKey });
       }
 
@@ -202,6 +261,8 @@ export default {
         if (parts.length === 0) return json({ error: 'No parts.' }, 400);
         const upload = env.BUCKET.resumeMultipartUpload(objectKey, uploadId);
         await upload.complete(parts);
+        const undone = await undoIfDeletedMeanwhile();
+        if (undone) return undone;
         return json({ ok: true, key: objectKey });
       }
 
@@ -222,6 +283,14 @@ export default {
     }
   },
 };
+
+/** Routes that create objects under the caller's prefix. */
+const WRITE_ROUTES = new Set([
+  'PUT /file',
+  'POST /multipart/create',
+  'PUT /multipart/part',
+  'POST /multipart/complete',
+]);
 
 async function handleAuthRoutes(
   request: Request,

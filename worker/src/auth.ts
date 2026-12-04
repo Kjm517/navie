@@ -133,6 +133,16 @@ interface JwksCacheEntry {
 const jwksCache = new Map<string, JwksCacheEntry>();
 const JWKS_TTL_MS = 10 * 60 * 1000;
 
+/**
+ * How long cached keys keep being trusted while refreshes fail.
+ *
+ * Without a bound, a JWKS outage meant the last keys fetched were trusted
+ * until the isolate recycled -- including a key Neon had retired after a
+ * compromise. An hour rides out an ordinary outage; past it, verification
+ * fails closed until a refresh succeeds.
+ */
+export const JWKS_MAX_STALE_MS = 60 * 60 * 1000;
+
 async function fetchJwks(baseUrl: string, force: boolean): Promise<Jwk[]> {
   const cached = jwksCache.get(baseUrl);
   if (
@@ -150,17 +160,27 @@ async function fetchJwks(baseUrl: string, force: boolean): Promise<Jwk[]> {
   // connection that never answered are the same event as far as this Worker
   // is concerned, and only catching the first turned a dropped connection
   // into "not signed in" for a token that was perfectly valid.
+  // One rule for both failure shapes, so neither can outlive the bound.
+  const usableStale = (): Jwk[] | null =>
+    cached &&
+    cached.keys.length > 0 &&
+    Date.now() - cached.fetchedAt < JWKS_MAX_STALE_MS
+      ? cached.keys
+      : null;
+
   let res: Response;
   try {
     res = await fetch(`${baseUrl}/.well-known/jwks.json`, {
       headers: { Accept: 'application/json' },
     });
   } catch (e) {
-    if (cached && cached.keys.length > 0) return cached.keys;
+    const stale = usableStale();
+    if (stale) return stale;
     throw new Error(`Failed to reach JWKS: ${(e as Error).message}`);
   }
   if (!res.ok) {
-    if (cached && cached.keys.length > 0) return cached.keys;
+    const stale = usableStale();
+    if (stale) return stale;
     throw new Error(`Failed to fetch JWKS (${res.status}).`);
   }
   const body = (await res.json()) as { keys?: Jwk[] };

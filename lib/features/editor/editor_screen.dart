@@ -23,6 +23,7 @@ import 'widgets/editor_prepare_overlay.dart';
 import 'widgets/editor_sidebar.dart';
 import 'widgets/editor_top_bar.dart';
 import 'search/document_search_panel.dart';
+import '../flashcards/flashcard_flow.dart';
 import 'quiz/quiz_flow.dart';
 import 'widgets/element_actions.dart';
 import 'widgets/page_settings_sheet.dart';
@@ -702,6 +703,12 @@ class _EditorState extends ConsumerState<_Editor> {
                   title: widget.document.title,
                   pageCount: state.pages.length,
                   onJumpToPage: _canvasController.jumpToPage,
+                ),
+                onFlashcards: () => FlashcardFlow.open(
+                  context,
+                  documentId: documentId,
+                  title: widget.document.title,
+                  pageCount: state.pages.length,
                 ),
                 onBack: _handleToolbarBack,
                 readingMode: _readingMode,

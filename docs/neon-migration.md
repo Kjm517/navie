@@ -324,6 +324,12 @@ live instead of deciding what to build.
    both break auth requests). Enable Data API + Managed Better Auth on `main`.
 2. Run `neon/schema.sql`. Check `neon_auth."user"` vs `neon_auth.users_sync`.
 3. Configure your own Google OAuth credentials; Neon's shared ones are test-only.
+   Then add the Worker's HTTPS origin (e.g. `https://notably-files.<account>.workers.dev`)
+   under **Neon Auth → Configuration → Domains**. Neon checks the `callbackURL`
+   that `/auth/google/start` sends and the reset link's `redirectTo` (the
+   Worker's own `/auth/reset` page) against that list, and rejects both on a
+   fresh branch without it. `AUTH_REDIRECT_ALLOWLIST` is a separate control —
+   the Worker-to-app hop — and does not replace this.
 4. Fill `NEON_DATA_API_URL`, `NEON_AUTH_BASE_URL` **and `NOTABLY_FILE_ENDPOINT`**
    in `.env`, then run `scripts/sync-env.sh`. The last one is easy to skip
    because it predates this migration and has a built-in default. That default
@@ -332,9 +338,10 @@ live instead of deciding what to build.
    local-only and the sign-in screen says `NOTABLY_FILE_ENDPOINT` is missing.
 5. `wrangler secret put NEON_API_KEY` and `NEON_DATABASE_URL`; set the four vars in
    `wrangler.toml`, including `AUTH_REDIRECT_ALLOWLIST`; deploy. Then add the
-   lifecycle rule that sweeps codes from abandoned Google sign-ins (they are
-   encrypted at rest, so this is hygiene rather than the only protection):
-   `npx wrangler r2 bucket lifecycle add notably-files auth-codes auth/codes/ --expire-days 1`
+   lifecycle rule that sweeps `auth/` -- pending flows, codes from abandoned
+   Google sign-ins, and the single-use claims (they are encrypted or
+   meaningless at rest, so this is hygiene rather than the only protection):
+   `npx wrangler r2 bucket lifecycle add notably-files auth-scratch auth/ --expire-days 1`
 6. Sign up through the app. Watch the Worker log: `resolveJwt` prints a line if the JWT
    came from the body rather than `Set-Auth-Jwt`.
    - **Then test Google specifically, in a browser with no existing session.**

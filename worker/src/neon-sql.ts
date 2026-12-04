@@ -110,6 +110,35 @@ export async function queryAuthUsers(
 }
 
 /**
+ * The identity with exactly this id, or null when there is none.
+ *
+ * Read as owner, so a null is a confirmed absence -- which is what the
+ * deletion path needs after the management API answers 404, a status that
+ * also covers a wrong project or branch id.
+ */
+export async function findAuthUserById(
+  databaseUrl: string | undefined,
+  uid: string,
+): Promise<AuthUserRow | null> {
+  const target = uid.trim();
+  if (!target) throw new Error('uid is required.');
+  const sql = connect(databaseUrl);
+  const table = await resolveIdentityTable(sql);
+  const rows = (
+    table === 'user'
+      ? await sql`select id, email, name from neon_auth."user" where id = ${target} limit 1`
+      : await sql`select id, email, name from neon_auth.users_sync where id = ${target} limit 1`
+  ) as Array<{ id: string; email?: string | null; name?: string | null }>;
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    id: r.id,
+    email: r.email ?? undefined,
+    displayName: r.name ?? undefined,
+  };
+}
+
+/**
  * Deletes every row this user owns in `public`.
  *
  * Step 2 of account deletion; step 1 is `deleteNeonUser`. Callers must have

@@ -17,6 +17,8 @@ part 'database.g.dart';
     Assets,
     UserPrefs,
     QuizAttempts,
+    FlashcardDecks,
+    Flashcards,
   ],
 )
 class AppDatabase extends _$AppDatabase {
@@ -24,7 +26,7 @@ class AppDatabase extends _$AppDatabase {
       : super(executor ?? _openConnection());
 
   @override
-  int get schemaVersion => 16;
+  int get schemaVersion => 18;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -145,6 +147,18 @@ class AppDatabase extends _$AppDatabase {
           }
           if (from < 16) {
             await m.createTable(userPrefs);
+          }
+          if (from < 17) {
+            await m.createTable(flashcardDecks);
+            await m.createTable(flashcards);
+          }
+          if (from < 18) {
+            // A fresh v17 -> v18 install created the table above with these
+            // columns already; only an existing v17 table needs them added.
+            if (from == 17) {
+              await m.addColumn(flashcardDecks, flashcardDecks.ownerUid);
+              await m.addColumn(flashcardDecks, flashcardDecks.generated);
+            }
           }
         },
         beforeOpen: (details) async {

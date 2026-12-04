@@ -134,6 +134,18 @@ void registerAccessTokenSupplier(
   _tokenSupplier = supplier;
 }
 
+/// Clears the global supplier, but only if [supplier] still holds it.
+///
+/// A disposed repository left its supplier registered, so a later global
+/// token request could be answered by a session that no longer exists. The
+/// identity check stops a disposed repository from clearing the supplier of
+/// the one that replaced it.
+void unregisterAccessTokenSupplier(
+  Future<String?> Function({bool forceRefresh}) supplier,
+) {
+  if (identical(_tokenSupplier, supplier)) _tokenSupplier = null;
+}
+
 /// Current access token for Worker / billing / admin Bearer calls.
 Future<String?> neonAccessToken({bool forceRefresh = false}) async {
   final supplier = _tokenSupplier;

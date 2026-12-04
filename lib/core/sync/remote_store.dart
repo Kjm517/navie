@@ -50,6 +50,8 @@ enum RemoteCollection {
   assets,
   quizzes,
   userPrefs,
+  flashcardDecks,
+  flashcards,
 }
 
 /// The cloud side of sync. Implemented by Firestore in production and by a

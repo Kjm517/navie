@@ -14,7 +14,7 @@
  *    not own. See `deleteAuthUserAndData`.
  */
 
-import { adminRoleAsOwner, purgeUserData } from './neon-sql';
+import { adminRoleAsOwner, findAuthUserById, purgeUserData } from './neon-sql';
 import { deleteNeonUser, type NeonAuthAdminEnv } from './neon-auth-admin';
 
 export interface AdminsDbEnv {
@@ -174,18 +174,63 @@ export async function deleteAuthUserAndData(
   deleted: boolean;
   /** The identity specifically — true even when the row purge then failed. */
   identityDeleted: boolean;
+  /**
+   * Known to still be able to sign in: the delete was refused, or the login
+   * is still in `neon_auth` and the auth API never claimed to delete it.
+   * False when unknown.
+   */
+  loginStillExists?: boolean;
   error?: string;
 }> {
   const identity = await deleteNeonUser(env, targetUid);
   if (!identity.deleted && identity.error) {
-    return { deleted: false, identityDeleted: false, error: identity.error };
+    return {
+      deleted: false,
+      identityDeleted: false,
+      loginStillExists: true,
+      error: identity.error,
+    };
   }
 
-  // No error and not deleted means the management API answered 404: the
-  // identity is not there. On a retry after a half-done deletion that is the
-  // expected answer, and treating it as failure left the console reporting
-  // "the login was not deleted" about a login that is demonstrably gone.
-  // Absent is the state we were asking for.
+  // No error and not deleted means the management API answered 404. On a
+  // retry after a half-done deletion that is the expected answer, and
+  // treating it as failure left the console reporting "the login was not
+  // deleted" about a login that is gone. But a 404 also comes back for a
+  // wrong project or branch id, so it is confirmed against `neon_auth`
+  // before the rows are purged and the marker cleared on its word.
+  // Checked after a successful delete as well. The management API and the
+  // owner connection are configured separately (NEON_BRANCH_ID vs
+  // NEON_DATABASE_URL); pointed at different branches, the identity goes
+  // from one while the purge runs -- and succeeds, finding nothing -- on the
+  // other, and the account's notes stay on the live branch with the marker
+  // cleared. If the login is still visible to the owner connection, the two
+  // disagree, and nothing is purged on that connection's word.
+  {
+    let stillThere: boolean;
+    try {
+      stillThere =
+        (await findAuthUserById(env.NEON_DATABASE_URL, targetUid)) !== null;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      return {
+        deleted: false,
+        identityDeleted: identity.deleted,
+        error: identity.deleted
+          ? `Login deleted, but its absence could not be confirmed in the database: ${message}`
+          : `The auth API reported no such login, and that could not be confirmed: ${message}`,
+      };
+    }
+    if (stillThere) {
+      return {
+        deleted: false,
+        identityDeleted: identity.deleted,
+        loginStillExists: !identity.deleted,
+        error: identity.deleted
+          ? 'The auth API deleted the login, but it is still in neon_auth on NEON_DATABASE_URL. The two point at different branches: check NEON_BRANCH_ID against NEON_DATABASE_URL.'
+          : 'The auth API reported no such login, but it is still in neon_auth. Check NEON_PROJECT_ID and NEON_BRANCH_ID.',
+      };
+    }
+  }
   const identityGone = true;
 
   try {

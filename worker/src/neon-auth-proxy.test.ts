@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  consumeCode,
+  claimOnce,
   isAllowedRedirect,
   issueCode,
   looksLikeJwt,
+  redeemCode,
+  resetPage,
+  resetSubmit,
   resolveJwt,
   sha256Base64Url,
 } from './neon-auth-proxy';
@@ -44,7 +47,24 @@ describe('isAllowedRedirect', () => {
   });
 
   it('matches a path prefix segment-wise', () => {
-    expect(isAllowedRedirect('notably://authfoo/x', env(list))).toBe(false);
+    // Same scheme and host throughout, so only the path guard decides. The
+    // previous case changed the host, and passed with the guard removed.
+    const paths = env('https://notably.app/auth');
+    expect(isAllowedRedirect('https://notably.app/auth', paths)).toBe(true);
+    expect(isAllowedRedirect('https://notably.app/auth/callback', paths)).toBe(true);
+    expect(isAllowedRedirect('https://notably.app/authfoo', paths)).toBe(false);
+    expect(isAllowedRedirect('https://notably.app/', paths)).toBe(false);
+  });
+
+  it('enforces a port the entry names, even the default one', () => {
+    const named = env('https://notably.app:443');
+    expect(isAllowedRedirect('https://notably.app/cb', named)).toBe(true);
+    expect(isAllowedRedirect('https://notably.app:443/cb', named)).toBe(true);
+    expect(isAllowedRedirect('https://notably.app:8443/cb', named)).toBe(false);
+  });
+
+  it('keeps a port-less entry as a wildcard for local dev', () => {
+    expect(isAllowedRedirect('http://localhost:5173/', env('http://localhost'))).toBe(true);
   });
 
   it('rejects a different scheme on an allowed host', () => {
@@ -88,6 +108,12 @@ describe('looksLikeJwt', () => {
     expect(looksLikeJwt('eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiJ4In0.sig')).toBe(false);
   });
 
+  it('rejects a readable header over a corrupt payload', () => {
+    expect(looksLikeJwt('eyJhbGciOiJFZERTQSJ9.%%%notbase64.c2ln')).toBe(false);
+    // Payload decodes, but to a string rather than a claims object.
+    expect(looksLikeJwt('eyJhbGciOiJFZERTQSJ9.Im5vdCBjbGFpbXMi.c2ln')).toBe(false);
+  });
+
   it('rejects empty segments and non-strings', () => {
     expect(looksLikeJwt('a..c')).toBe(false);
     expect(looksLikeJwt('')).toBe(false);
@@ -109,8 +135,17 @@ describe('looksLikeJwt', () => {
 class FakeBucket {
   readonly store = new Map<string, string>();
 
-  async put(key: string, value: string): Promise<void> {
+  /** Honours `If-None-Match: *` the way R2 does: create-once, else null. */
+  async put(
+    key: string,
+    value: string,
+    options?: { onlyIf?: Headers },
+  ): Promise<object | null> {
+    if (options?.onlyIf?.get('If-None-Match') === '*' && this.store.has(key)) {
+      return null;
+    }
     this.store.set(key, value);
+    return {};
   }
 
   async get(key: string): Promise<{ text(): Promise<string> } | null> {
@@ -137,83 +172,95 @@ const atobLoose = (v: string) => {
 
 describe('one-time OAuth codes', () => {
   const verifier = 'v_abcdefghijklmnopqrstuvwxyz0123456789';
+  const issue = async (b: R2Bucket, token = 'sess_123') =>
+    issueCode(b, token, await sha256Base64Url(verifier));
 
   it('round-trips the session and challenge', async () => {
     const b = bucket();
-    const challenge = await sha256Base64Url(verifier);
-    const code = await issueCode(b, 'sess_123', challenge);
-
-    const claims = await consumeCode(b, code);
-    expect(claims?.st).toBe('sess_123');
-    expect(claims?.ch).toBe(challenge);
+    const code = await issue(b);
+    const result = await redeemCode(b, code, verifier);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.claims.st).toBe('sess_123');
+      expect(result.claims.ch).toBe(await sha256Base64Url(verifier));
+    }
   });
 
   it('never puts the session token in the code itself', async () => {
-    // The whole point of this round. An observer of the callback URL must
-    // learn nothing from it.
     const code = await issueCode(bucket(), 'sess_secret_value', 'ch');
     expect(code).not.toContain('sess_secret_value');
-    expect(() => atob(code.replace(/-/g, '+').replace(/_/g, '/'))).not.toThrow();
-    const decoded = atob(code.replace(/-/g, '+').replace(/_/g, '/'));
-    expect(decoded).not.toContain('sess_secret_value');
+    expect(atobLoose(code)).not.toContain('sess_secret_value');
   });
 
   it('stores nothing a bucket reader could replay', async () => {
     const b = new FakeBucket();
-    const code = await issueCode(
-      b as unknown as R2Bucket,
-      'sess_readable_secret',
-      await sha256Base64Url(verifier),
-    );
+    const code = await issue(b as unknown as R2Bucket, 'sess_readable_secret');
 
     expect(b.store.size).toBe(1);
     const [[key, value]] = [...b.store.entries()];
-    // Neither the token nor the challenge is readable at rest...
     expect(value).not.toContain('sess_readable_secret');
     expect(atobLoose(value)).not.toContain('sess_readable_secret');
-    // ...and the object name does not give away the code that unlocks it.
     expect(key.startsWith('auth/codes/')).toBe(true);
     expect(key).not.toContain(code);
   });
 
   it('cannot be redeemed twice', async () => {
     const b = bucket();
-    const code = await issueCode(b, 'sess_123', 'ch');
-    expect(await consumeCode(b, code)).not.toBeNull();
-    expect(await consumeCode(b, code)).toBeNull();
+    const code = await issue(b);
+    expect((await redeemCode(b, code, verifier)).ok).toBe(true);
+    expect(await redeemCode(b, code, verifier)).toEqual({ ok: false, reason: 'invalid' });
   });
 
-  it('burns the code even when the caller cannot prove the verifier', async () => {
+  it('lets exactly one of two concurrent redemptions through', async () => {
     const b = bucket();
-    const code = await issueCode(b, 'sess_123', await sha256Base64Url(verifier));
-    await consumeCode(b, code);
-    // A wrong verifier still costs the attacker the code.
-    expect(await consumeCode(b, code)).toBeNull();
+    const code = await issue(b);
+    const results = await Promise.all([
+      redeemCode(b, code, verifier),
+      redeemCode(b, code, verifier),
+    ]);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+  });
+
+  it('leaves the code for the real app when the proof is wrong', async () => {
+    // Someone who saw the code but lacks the verifier must not be able to
+    // burn it out from under the device that started the flow.
+    const b = bucket();
+    const code = await issue(b);
+    expect(await redeemCode(b, code, 'not-the-verifier')).toEqual({
+      ok: false,
+      reason: 'wrong_device',
+    });
+    expect((await redeemCode(b, code, verifier)).ok).toBe(true);
   });
 
   it('rejects an unknown code', async () => {
-    expect(await consumeCode(bucket(), 'A'.repeat(32))).toBeNull();
+    expect((await redeemCode(bucket(), 'A'.repeat(32), verifier)).ok).toBe(false);
   });
 
   it('refuses an id that could escape the key prefix', async () => {
     const b = bucket();
-    expect(await consumeCode(b, '../../config/users-index.json')).toBeNull();
-    expect(await consumeCode(b, 'short')).toBeNull();
-    expect(await consumeCode(b, '')).toBeNull();
+    for (const id of ['../../config/users-index.json', 'short', '']) {
+      expect(await redeemCode(b, id, verifier)).toEqual({ ok: false, reason: 'invalid' });
+    }
   });
 
   it('carries a two-minute expiry', async () => {
     const b = bucket();
-    const code = await issueCode(b, 'sess_123', 'ch');
-    const claims = await consumeCode(b, code);
-    expect(claims!.exp - Math.floor(Date.now() / 1000)).toBeLessThanOrEqual(120);
-    expect(claims!.exp).toBeGreaterThan(Math.floor(Date.now() / 1000));
+    const code = await issue(b);
+    const result = await redeemCode(b, code, verifier);
+    if (!result.ok) throw new Error('expected a redemption');
+    const now = Math.floor(Date.now() / 1000);
+    expect(result.claims.exp - now).toBeLessThanOrEqual(120);
+    expect(result.claims.exp).toBeGreaterThan(now);
   });
+});
 
-  it('binds to exactly one verifier', async () => {
-    const challenge = await sha256Base64Url(verifier);
-    expect(await sha256Base64Url('another-verifier')).not.toBe(challenge);
-    expect(await sha256Base64Url(verifier)).toBe(challenge);
+describe('claimOnce', () => {
+  it('is true for the first caller only', async () => {
+    const b = bucket();
+    expect(await claimOnce(b, 'x')).toBe(true);
+    expect(await claimOnce(b, 'x')).toBe(false);
+    expect(await claimOnce(b, 'y')).toBe(true);
   });
 });
 
@@ -252,5 +299,61 @@ describe('resolveJwt body handling', () => {
     await expect(resolveJwt('https://auth.test', 'tok')).rejects.toThrow(
       /unparseable/,
     );
+  });
+});
+
+/**
+ * The reset email used to point at the app's OAuth redirect, where nothing
+ * could take a new password. It now lands on this page.
+ */
+describe('password reset page', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const submit = (fields: Record<string, string>) => {
+    const body = new URLSearchParams(fields);
+    return new Request('https://w.test/auth/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+  };
+
+  it('escapes the token into the form', async () => {
+    const res = resetPage(new URL('https://w.test/auth/reset?token=a"><script>x</script>'));
+    const html = await res.text();
+    expect(html).not.toContain('<script>x');
+    expect(html).toContain('&quot;&gt;&lt;script&gt;');
+    expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+  });
+
+  it('explains an expired link instead of showing a form', async () => {
+    const res = resetPage(new URL('https://w.test/auth/reset?error=INVALID_TOKEN'));
+    expect(res.status).toBe(400);
+    expect(await res.text()).not.toContain('<form');
+  });
+
+  it('refuses mismatched passwords without calling upstream', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const res = await resetSubmit(
+      submit({ token: 't', password: 'longenough1', confirm: 'different11' }),
+      'https://auth.test',
+    );
+    expect(res.status).toBe(400);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('sends the new password and token to Better Auth', async () => {
+    const fetchSpy = vi.fn(async () => new Response('{"status":true}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const res = await resetSubmit(
+      submit({ token: 'tok_1', password: 'longenough1', confirm: 'longenough1' }),
+      'https://auth.test',
+    );
+    expect(res.status).toBe(200);
+    const [calledUrl, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    expect(calledUrl).toBe('https://auth.test/reset-password');
+    expect(JSON.parse(String(init.body))).toEqual({ newPassword: 'longenough1', token: 'tok_1' });
   });
 });

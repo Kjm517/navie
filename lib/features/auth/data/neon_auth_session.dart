@@ -154,8 +154,11 @@ class NeonAuthSession {
   }
 
   Future<void> dispose() async {
-    await _users.close();
+    // The client first, and the stream without waiting: close() on a
+    // broadcast controller completes only once every listener is done, and a
+    // paused listener would otherwise keep the HTTP client open for good.
     _client.close();
+    unawaited(_users.close());
   }
 
   // ---- Email + password ----------------------------------------------------
@@ -189,11 +192,8 @@ class NeonAuthSession {
     );
   }
 
-  Future<void> sendPasswordReset(String email, {String? redirect}) async {
-    await _post('password-reset', {
-      'email': email.trim(),
-      if (redirect != null && redirect.isNotEmpty) 'redirect': redirect,
-    });
+  Future<void> sendPasswordReset(String email) async {
+    await _post('password-reset', {'email': email.trim()});
   }
 
   /// Drops the verifier of a Google flow that was started and not finished.
@@ -294,6 +294,11 @@ class NeonAuthSession {
         'exchange_unavailable' =>
           'Google sign-in could not start securely. Update the app and try '
               'again.',
+        'expired' => 'That Google sign-in expired or was already used. '
+            'Try again.',
+        'wrong_browser' => 'Google sign-in finished in a different browser '
+            'from the one that started it. Try again, and finish it in the '
+            'same browser.',
         _ => 'Google sign-in failed ($error).',
       });
     }
@@ -412,8 +417,15 @@ class NeonAuthSession {
     // sync engine nobody was signed in while that user's credentials were
     // live.
     _users.add(null);
-    await _prefs.remove(persistKey);
-    await _prefs.remove(_stateKey);
+    // Both removals start here, before the first await: SharedPreferences
+    // drops a key from its cache synchronously, so a sign-in that lands
+    // while the platform write is pending can no longer find the old
+    // session -- or the old PKCE verifier -- and pick it back up.
+    final cleared = Future.wait([
+      _prefs.remove(persistKey),
+      _prefs.remove(_stateKey),
+    ]);
+    await cleared;
 
     if (sessionToken != null) {
       // Best effort, and deliberately after the local state is already gone:
@@ -493,8 +505,17 @@ class NeonAuthSession {
   Future<AppUser> _apply(
     Map<String, dynamic> session, {
     int? startedAt,
-  }) async =>
-      (await _install(session, startedAt: startedAt)).user;
+  }) async {
+    final installed = await _install(session, startedAt: startedAt);
+    // Re-checked after the `_save()` await inside [_install]: a sign-out or
+    // another sign-in in that window has replaced this session, and
+    // returning its user would tell the caller it is signed in as someone
+    // [currentUser] no longer is.
+    if (installed.generation != _generation) {
+      throw const AuthFailure('That sign-in was superseded.');
+    }
+    return installed.user;
+  }
 
   /// [_apply], also reporting the generation as it stood right after this
   /// call committed -- before the `_save()` await, during which another
@@ -525,13 +546,22 @@ class NeonAuthSession {
 
     // ---- commit ----
     final previous = _user;
+    final previousToken = _sessionToken;
+    final nextToken = session['session_token'] as String?;
     _accessToken = access;
-    _sessionToken = (session['session_token'] as String?) ?? _sessionToken;
+    _sessionToken = nextToken ?? _sessionToken;
     _expiresAt = expires;
     _user = user;
     // A new account is now installed, so anything still in flight for the old
-    // one is stale from here on.
-    if (!_sameAccount(previous, user)) _generation++;
+    // one is stale from here on. So is anything in flight for the old
+    // *session* of the same account: signing in again as the same user
+    // replaces the session token, and a refresh still holding the old one
+    // would otherwise reinstall it over the new session. Not announced --
+    // the account listeners care about has not changed.
+    final sessionReplaced = previousToken != null &&
+        nextToken != null &&
+        nextToken != previousToken;
+    if (!_sameAccount(previous, user) || sessionReplaced) _generation++;
     final installed = _generation;
 
     if (_persist) await _save();

@@ -13,9 +13,16 @@ final authRepositoryProvider = Provider<AuthRepository?>((ref) {
   // A few features reach for a bearer token without a provider in hand
   // (file_sync, user_telemetry, paymongo_billing), as they did under
   // Supabase. Point that global at this session.
-  registerAccessTokenSupplier(repo.idToken);
+  // One tear-off, kept, so disposal can tell whether it still owns the
+  // registration: two tear-offs of the same method are equal but not
+  // identical.
+  final supplier = repo.idToken;
+  registerAccessTokenSupplier(supplier);
 
-  ref.onDispose(repo.dispose);
+  ref.onDispose(() {
+    unregisterAccessTokenSupplier(supplier);
+    repo.dispose();
+  });
   return repo;
 });
 
