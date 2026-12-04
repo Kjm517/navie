@@ -451,7 +451,27 @@ export interface PendingPurge {
   displayName?: string;
   since: string;
   actorUid: string;
+  /**
+   * Set once identity and rows are both gone. The deletion is finished as
+   * far as the operator is concerned, but the marker stays until this time
+   * so the scheduled sweep can clear any upload that was already admitted
+   * when the tombstone went down (see [finishSettledPurges]).
+   */
+  settleAfter?: string;
 }
+
+/**
+ * How long after a deletion an upload admitted before the tombstone could
+ * still commit. A request body streams for as long as the client sends it,
+ * so this is generous; the cost of waiting is one R2 list per account.
+ */
+export const SETTLE_WINDOW_MS = 60 * 60 * 1000;
+/**
+ * A settling marker still present this long after its time means the
+ * scheduled sweep is not running. It is listed again then, so the operator
+ * sees it rather than it sitting silently.
+ */
+const SETTLE_OVERDUE_MS = 24 * 60 * 60 * 1000;
 
 const pendingPurgeKey = (uid: string) =>
   PENDING_PURGE_PREFIX + encodeURIComponent(uid) + '.json';
@@ -502,14 +522,30 @@ export async function markPendingPurge(
   });
 }
 
+/**
+ * The longest contact field copied into metadata. R2 rejects an object whose
+ * metadata passes 8 KiB, and the profile editor accepts names longer than
+ * that: copied whole, a long name failed the marker write and stopped the
+ * deletion before it began. The body keeps the full value; the listing gets
+ * a prefix, which is still enough to search by.
+ */
+const METADATA_FIELD_MAX = 256;
+
+function clip(value: string): string {
+  return value.length > METADATA_FIELD_MAX
+    ? value.slice(0, METADATA_FIELD_MAX)
+    : value;
+}
+
 function markerMetadata(marker: PendingPurge): Record<string, string> {
   const meta: Record<string, string> = {
     uid: marker.uid,
     since: marker.since,
     actorUid: marker.actorUid,
   };
-  if (marker.email) meta.email = marker.email;
-  if (marker.displayName) meta.displayName = marker.displayName;
+  if (marker.email) meta.email = clip(marker.email);
+  if (marker.displayName) meta.displayName = clip(marker.displayName);
+  if (marker.settleAfter) meta.settleAfter = marker.settleAfter;
   return meta;
 }
 
@@ -523,7 +559,47 @@ function markerFromMetadata(
     displayName: meta.displayName || undefined,
     since: meta.since ?? '',
     actorUid: meta.actorUid ?? '',
+    settleAfter: meta.settleAfter || undefined,
   };
+}
+
+/** Listed to the operator: unfinished, or settling long past its time. */
+function needsOperator(marker: PendingPurge, now: number): boolean {
+  if (!marker.settleAfter) return true;
+  const at = Date.parse(marker.settleAfter);
+  return Number.isNaN(at) || now > at + SETTLE_OVERDUE_MS;
+}
+
+async function readMarker(
+  bucket: R2Bucket,
+  key: string,
+): Promise<{ marker: PendingPurge; etag?: string } | null> {
+  const body = await bucket.get(key);
+  if (!body) return null;
+  try {
+    const marker = JSON.parse(await body.text()) as PendingPurge;
+    return marker.uid ? { marker, etag: body.etag } : null;
+  } catch {
+    // A corrupt marker is skipped, not fatal to the whole user list.
+    return null;
+  }
+}
+
+/**
+ * Rewrites [marker] with metadata, only if it is still the version read.
+ * Markers written before they carried metadata are upgraded this way as the
+ * console lists them, so the legacy read path empties itself.
+ */
+async function rewriteMarker(
+  bucket: R2Bucket,
+  key: string,
+  marker: PendingPurge,
+  etag: string | undefined,
+): Promise<void> {
+  await bucket.put(key, JSON.stringify(marker), {
+    ...(etag ? { onlyIf: { etagMatches: etag } } : {}),
+    customMetadata: markerMetadata(marker),
+  });
 }
 
 function markerMatches(marker: PendingPurge, q: string): boolean {
@@ -542,34 +618,44 @@ export async function clearPendingPurge(
 }
 
 /**
- * The most markers one listing returns, and the most legacy markers (written
- * before markers carried metadata) it reads one get at a time. Past this
- * many unfinished deletions something systemic is wrong and the operator
- * needs the logs, not a page that times out.
+ * Marks [uid]'s deletion done but not yet settled: identity and rows are
+ * gone, and the marker now waits out [SETTLE_WINDOW_MS] for the scheduled
+ * sweep instead of being cleared.
+ *
+ * Clearing it at once left nothing durable behind if an upload admitted
+ * before the tombstone committed after the last sweep *and* its own
+ * post-write cleanup failed: an orphaned object with no record anywhere.
  */
-export const MAX_PENDING_PURGES_LISTED = 200;
-const PENDING_PURGE_READ_CONCURRENCY = 16;
-/** Pages of 1000 keys: ten thousand markers, far past any real backlog. */
-const MAX_PENDING_PURGE_PAGES = 10;
+export async function settlePendingPurge(
+  bucket: R2Bucket,
+  uid: string,
+  now = Date.now(),
+): Promise<void> {
+  const key = pendingPurgeKey(uid);
+  const read = await readMarker(bucket, key);
+  const marker: PendingPurge = read?.marker ?? {
+    uid,
+    since: new Date(now).toISOString(),
+    actorUid: '',
+  };
+  marker.settleAfter = new Date(now + SETTLE_WINDOW_MS).toISOString();
+  await bucket.put(key, JSON.stringify(marker), {
+    customMetadata: markerMetadata(marker),
+  });
+}
 
 /**
- * Unfinished deletions, filtered by [query] (uid, email or name) before the
- * cap is applied.
- *
- * Filtering after a cap made any marker past the first 200 unreachable --
- * even an exact uid search could not find it. Every marker's fields now come
- * back with the listing itself, so the whole set is searched and only the
- * result is bounded.
+ * The scheduled half of a deletion: for every marker past its settle time,
+ * sweeps `users/{uid}/` once more and only then removes the marker. Runs
+ * from the Worker's cron trigger; a failure leaves the marker for the next
+ * run. Returns how many deletions it finished.
  */
-export async function listPendingPurges(
+export async function finishSettledPurges(
   bucket: R2Bucket,
-  query = '',
-): Promise<PendingPurge[]> {
-  const q = query.trim().toLowerCase();
-  const found: PendingPurge[] = [];
-  const legacyKeys: string[] = [];
+  now = Date.now(),
+): Promise<number> {
+  let finished = 0;
   let cursor: string | undefined;
-  let pages = 0;
   do {
     const page = await bucket.list({
       prefix: PENDING_PURGE_PREFIX,
@@ -579,39 +665,95 @@ export async function listPendingPurges(
     });
     for (const obj of page.objects) {
       const marker = markerFromMetadata(obj.customMetadata);
-      if (marker) {
-        if (!q || markerMatches(marker, q)) found.push(marker);
-      } else if (legacyKeys.length < MAX_PENDING_PURGES_LISTED) {
-        legacyKeys.push(obj.key);
+      if (!marker?.settleAfter) continue;
+      const at = Date.parse(marker.settleAfter);
+      if (Number.isNaN(at) || at > now) continue;
+      try {
+        await sweepUserPrefix(bucket, marker.uid);
+        await bucket.delete(obj.key);
+        finished += 1;
+      } catch (e) {
+        console.error(`Settling the deletion of ${marker.uid} failed:`, e);
       }
     }
-    pages += 1;
-    cursor =
-      page.truncated && pages < MAX_PENDING_PURGE_PAGES ? page.cursor : undefined;
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return finished;
+}
+
+/**
+ * The most markers one listing returns, and the most legacy markers (written
+ * before markers carried metadata) one listing reads with a get each. Each
+ * legacy marker read is upgraded in place, so the next listing reaches the
+ * ones after it.
+ */
+export const MAX_PENDING_PURGES_LISTED = 200;
+const PENDING_PURGE_READ_CONCURRENCY = 16;
+
+/**
+ * Unfinished deletions, filtered by [query] (uid, email or name) before the
+ * result is bounded.
+ *
+ * Every page is listed, with each marker's fields as metadata, so the
+ * search covers all of them; R2 may return fewer than 1000 keys a page when
+ * metadata is included, so no page count is assumed. A query that is
+ * exactly a uid is also looked up by key, which finds a marker whatever the
+ * listing did. Markers from before the metadata are read, bounded, and
+ * upgraded as they are.
+ */
+export async function listPendingPurges(
+  bucket: R2Bucket,
+  query = '',
+  now = Date.now(),
+): Promise<PendingPurge[]> {
+  const exact = query.trim();
+  const q = exact.toLowerCase();
+  const found = new Map<string, PendingPurge>();
+  const consider = (marker: PendingPurge) => {
+    if (needsOperator(marker, now) && (!q || markerMatches(marker, q))) {
+      found.set(marker.uid, marker);
+    }
+  };
+  const legacyKeys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({
+      prefix: PENDING_PURGE_PREFIX,
+      cursor,
+      limit: 1000,
+      include: ['customMetadata'],
+    });
+    for (const obj of page.objects) {
+      const marker = markerFromMetadata(obj.customMetadata);
+      if (marker) consider(marker);
+      else if (legacyKeys.length < MAX_PENDING_PURGES_LISTED) legacyKeys.push(obj.key);
+    }
+    cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
 
-  // Markers from before the metadata: read in parallel, a bounded number at
-  // a time.
-  const read = async (key: string): Promise<PendingPurge | null> => {
-    const body = await bucket.get(key);
-    if (!body) return null;
+  const readAndUpgrade = async (key: string): Promise<PendingPurge | null> => {
+    const read = await readMarker(bucket, key);
+    if (!read) return null;
     try {
-      const marker = JSON.parse(await body.text()) as PendingPurge;
-      return marker.uid ? marker : null;
-    } catch {
-      // A corrupt marker is skipped, not fatal to the whole user list.
-      return null;
+      await rewriteMarker(bucket, key, read.marker, read.etag);
+    } catch (e) {
+      // Still listed from the body; the next listing tries again.
+      console.error('Upgrading a pending-purge marker failed:', e);
     }
+    return read.marker;
   };
   for (let i = 0; i < legacyKeys.length; i += PENDING_PURGE_READ_CONCURRENCY) {
     const batch = await Promise.all(
-      legacyKeys.slice(i, i + PENDING_PURGE_READ_CONCURRENCY).map(read),
+      legacyKeys.slice(i, i + PENDING_PURGE_READ_CONCURRENCY).map(readAndUpgrade),
     );
-    for (const marker of batch) {
-      if (marker && (!q || markerMatches(marker, q))) found.push(marker);
-    }
+    for (const marker of batch) if (marker) consider(marker);
   }
-  return found.slice(0, MAX_PENDING_PURGES_LISTED);
+
+  if (exact && !found.has(exact)) {
+    const read = await readMarker(bucket, pendingPurgeKey(exact));
+    if (read && needsOperator(read.marker, now)) found.set(exact, read.marker);
+  }
+  return [...found.values()].slice(0, MAX_PENDING_PURGES_LISTED);
 }
 
 const DELETED_USER_PREFIX = 'config/deleted-users/';

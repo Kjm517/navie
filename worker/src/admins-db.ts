@@ -187,7 +187,14 @@ export async function deleteAuthUserAndData(
   // deleted" about a login that is gone. But a 404 also comes back for a
   // wrong project or branch id, so it is confirmed against `neon_auth`
   // before the rows are purged and the marker cleared on its word.
-  if (!identity.deleted) {
+  // Checked after a successful delete as well. The management API and the
+  // owner connection are configured separately (NEON_BRANCH_ID vs
+  // NEON_DATABASE_URL); pointed at different branches, the identity goes
+  // from one while the purge runs -- and succeeds, finding nothing -- on the
+  // other, and the account's notes stay on the live branch with the marker
+  // cleared. If the login is still visible to the owner connection, the two
+  // disagree, and nothing is purged on that connection's word.
+  {
     let stillThere: boolean;
     try {
       stillThere =
@@ -196,16 +203,19 @@ export async function deleteAuthUserAndData(
       const message = e instanceof Error ? e.message : String(e);
       return {
         deleted: false,
-        identityDeleted: false,
-        error: `The auth API reported no such login, and that could not be confirmed: ${message}`,
+        identityDeleted: identity.deleted,
+        error: identity.deleted
+          ? `Login deleted, but its absence could not be confirmed in the database: ${message}`
+          : `The auth API reported no such login, and that could not be confirmed: ${message}`,
       };
     }
     if (stillThere) {
       return {
         deleted: false,
-        identityDeleted: false,
-        error:
-          'The auth API reported no such login, but it is still in neon_auth. Check NEON_PROJECT_ID and NEON_BRANCH_ID.',
+        identityDeleted: identity.deleted,
+        error: identity.deleted
+          ? 'The auth API deleted the login, but it is still in neon_auth on NEON_DATABASE_URL. The two point at different branches: check NEON_BRANCH_ID against NEON_DATABASE_URL.'
+          : 'The auth API reported no such login, but it is still in neon_auth. Check NEON_PROJECT_ID and NEON_BRANCH_ID.',
       };
     }
   }

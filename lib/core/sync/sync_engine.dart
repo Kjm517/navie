@@ -308,7 +308,18 @@ class SyncEngine {
     // Claimed before the first await. Claimed after `_online()`, two calls
     // made during that await both passed the guard and ran at once.
     _running = true;
-    if (!await _online()) {
+    final bool online;
+    try {
+      online = await _online();
+    } catch (_) {
+      // Released before rethrowing: the claim above sits outside the run's
+      // `finally`, and a connectivity check that threw used to leave it set,
+      // so every later call returned at the guard for the rest of the
+      // session.
+      _running = false;
+      rethrow;
+    }
+    if (!online) {
       _running = false;
       _emit(_offlineStatus);
       return;
@@ -692,6 +703,14 @@ class SyncEngine {
     );
     final written = <String>{};
     for (final record in records) {
+      if (_malformed(
+        record,
+        strings: ['documentId', 'title', 'sourceLabel', 'createdAt'],
+        numbers: ['cardCount'],
+        bools: ['generated'],
+      )) {
+        continue;
+      }
       // Only link a document this device actually has; a dangling id would
       // fail the foreign key and take the whole pull down with it.
       final documentId = record.data['documentId'] as String?;
@@ -780,10 +799,28 @@ class SyncEngine {
       ..._cardsAwaitingDeck,
       for (final r in fetched) r.id: r,
     };
-    _cardsAwaitingDeck.clear();
+    // Built apart and swapped in only once every record is handled. Cleared
+    // up front, a write that failed part-way (a full disk, say) dropped the
+    // queued cards with it, and the next incremental pull -- whose window
+    // no longer reaches them -- could not bring them back.
+    final stillWaiting = <String, RemoteRecord>{};
     final touchedDecks = <String>{};
     for (final record in byId.values) {
-      final deckId = record.data['deckId'] as String?;
+      if (_malformed(
+        record,
+        strings: ['deckId', 'front', 'back', 'hint', 'dueAt', 'lastReviewedAt'],
+        numbers: [
+          'sourcePage',
+          'orderIndex',
+          'ease',
+          'intervalDays',
+          'repetitions',
+          'lapses',
+        ],
+      )) {
+        continue;
+      }
+      final deckId = _stringField(record, 'deckId');
       if (deckId == null) continue;
 
       // Read, compare and write in one transaction, as for decks: a review
@@ -853,11 +890,47 @@ class SyncEngine {
         if (local != null) touchedDecks.add(local.deckId);
         return false;
       });
-      if (deckMissing && _cardsAwaitingDeck.length < _maxCardsAwaitingDeck) {
-        _cardsAwaitingDeck[record.id] = record;
+      if (deckMissing && stillWaiting.length < _maxCardsAwaitingDeck) {
+        stillWaiting[record.id] = record;
       }
     }
+    _cardsAwaitingDeck
+      ..clear()
+      ..addAll(stillWaiting);
     return touchedDecks;
+  }
+
+  /// [key] as a string, or null when absent *or of another type*.
+  ///
+  /// The Data API accepts any JSON this account writes, and a cast on a
+  /// wrong-typed field threw out of the whole pull -- before the cursor and
+  /// the file-download drain, so one bad row stopped both on every run.
+  static String? _stringField(RemoteRecord record, String key) {
+    final value = record.data[key];
+    return value is String ? value : null;
+  }
+
+  /// True for a record the typed decoders cannot read: a field present with
+  /// the wrong JSON type. Skipped and logged, never thrown -- see
+  /// [_stringField].
+  static bool _malformed(
+    RemoteRecord record, {
+    List<String> strings = const [],
+    List<String> numbers = const [],
+    List<String> bools = const [],
+  }) {
+    bool wrong(String key, bool Function(Object) ok) {
+      final v = record.data[key];
+      return v != null && !ok(v);
+    }
+
+    if (strings.any((k) => wrong(k, (v) => v is String)) ||
+        numbers.any((k) => wrong(k, (v) => v is num)) ||
+        bools.any((k) => wrong(k, (v) => v is bool))) {
+      debugPrint('Skipping malformed record ${record.id}.');
+      return true;
+    }
+    return false;
   }
 
   /// Sets each deck's stored `cardCount` from the live cards it now holds.
@@ -868,25 +941,32 @@ class SyncEngine {
   /// the pull instead. Neither dirty nor re-stamped -- the count is derived,
   /// and every device that pulls the same cards arrives at the same number,
   /// so replicating it again would only bounce it between devices.
+  ///
+  /// Each deck's count and write run in one transaction, so an `addCards`
+  /// landing between them cannot be overwritten with the older count.
   Future<void> _reconcileCardCounts(Set<String> deckIds) async {
     for (final deckId in deckIds) {
-      final count = _db.flashcards.id.count();
-      final query = _db.selectOnly(_db.flashcards)
-        ..addColumns([count])
-        ..where(
-          _db.flashcards.deckId.equals(deckId) &
-              _db.flashcards.deletedAt.isNull(),
-        );
-      final live = (await query.getSingle()).read(count) ?? 0;
-      await (_db.update(_db.flashcardDecks)
-            ..where(
-              (d) =>
-                  d.id.equals(deckId) &
-                  d.ownerUid.equals(uid) &
-                  d.cardCount.equals(live).not(),
-            ))
-          .write(FlashcardDecksCompanion(cardCount: Value(live)));
+      await _db.transaction(() => _reconcileCardCount(deckId));
     }
+  }
+
+  Future<void> _reconcileCardCount(String deckId) async {
+    final count = _db.flashcards.id.count();
+    final query = _db.selectOnly(_db.flashcards)
+      ..addColumns([count])
+      ..where(
+        _db.flashcards.deckId.equals(deckId) &
+            _db.flashcards.deletedAt.isNull(),
+      );
+    final live = (await query.getSingle()).read(count) ?? 0;
+    await (_db.update(_db.flashcardDecks)
+          ..where(
+            (d) =>
+                d.id.equals(deckId) &
+                d.ownerUid.equals(uid) &
+                d.cardCount.equals(live).not(),
+          ))
+        .write(FlashcardDecksCompanion(cardCount: Value(live)));
   }
 
   /// Notes created before sign-in (or during the auth-restore splash) have a

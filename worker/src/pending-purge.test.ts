@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   MAX_PENDING_PURGES_LISTED,
+  SETTLE_WINDOW_MS,
   clearPendingPurge,
+  finishSettledPurges,
+  settlePendingPurge,
   isUserDeleted,
   listPendingPurges,
   markPendingPurge,
@@ -17,17 +20,34 @@ import {
 class FakeBucket {
   readonly store = new Map<string, string>();
   readonly meta = new Map<string, Record<string, string>>();
+  readonly etags = new Map<string, string>();
   gets = 0;
+  private version = 0;
 
   async put(
     key: string,
     value: string,
-    opts?: { onlyIf?: Headers; customMetadata?: Record<string, string> },
+    opts?: {
+      onlyIf?: Headers | { etagMatches?: string };
+      customMetadata?: Record<string, string>;
+    },
   ): Promise<object | null> {
-    if (opts?.onlyIf?.get('If-None-Match') === '*' && this.store.has(key)) {
-      return null;
+    const onlyIf = opts?.onlyIf;
+    if (onlyIf instanceof Headers) {
+      if (onlyIf.get('If-None-Match') === '*' && this.store.has(key)) return null;
+    } else if (onlyIf?.etagMatches !== undefined) {
+      if (this.etags.get(key) !== onlyIf.etagMatches) return null;
+    }
+    // R2's limit, which a long display name used to exceed.
+    if (opts?.customMetadata) {
+      const size = Object.entries(opts.customMetadata).reduce(
+        (n, [k, v]) => n + k.length + v.length,
+        0,
+      );
+      if (size > 8192) throw new Error('metadata too large');
     }
     this.store.set(key, value);
+    this.etags.set(key, `e${++this.version}`);
     if (opts?.customMetadata) this.meta.set(key, opts.customMetadata);
     else this.meta.delete(key);
     return {};
@@ -37,16 +57,19 @@ class FakeBucket {
     return this.store.has(key) ? {} : null;
   }
 
-  async get(key: string): Promise<{ text(): Promise<string> } | null> {
+  async get(
+    key: string,
+  ): Promise<{ text(): Promise<string>; etag?: string } | null> {
     this.gets += 1;
     const value = this.store.get(key);
     if (value === undefined) return null;
-    return { text: async () => value };
+    return { text: async () => value, etag: this.etags.get(key) };
   }
 
   async delete(key: string): Promise<void> {
     this.store.delete(key);
     this.meta.delete(key);
+    this.etags.delete(key);
   }
 
   async list(opts: {
@@ -160,6 +183,40 @@ describe('pending purge markers', () => {
     expect(hits.map((m) => m.email)).toEqual([late]);
   });
 
+  it('survives a display name longer than R2 allows in metadata', async () => {
+    const b = new FakeBucket();
+    const long = 'n'.repeat(9000);
+    await markPendingPurge(b as unknown as R2Bucket, 'u5', actor, {
+      displayName: long,
+    });
+    const [listed] = await listPendingPurges(b as unknown as R2Bucket, 'nnnn');
+    expect(listed.uid).toBe('u5');
+    // The body keeps the whole name.
+    const body = JSON.parse(b.store.get('config/pending-purges/u5.json')!);
+    expect(body.displayName).toBe(long);
+  });
+
+  it('reaches legacy markers past the bound, by uid and after upgrading', async () => {
+    const b = new FakeBucket();
+    const total = MAX_PENDING_PURGES_LISTED + 50;
+    for (let i = 0; i < total; i++) {
+      // Written as before markers carried metadata.
+      await b.put(
+        `config/pending-purges/legacy_${String(i).padStart(3, '0')}.json`,
+        JSON.stringify({ uid: `legacy_${String(i).padStart(3, '0')}`, email: `l${i}@b.test`, since: '', actorUid: 'x' }),
+      );
+    }
+    const last = `legacy_${String(total - 1).padStart(3, '0')}`;
+    // An exact uid is looked up by key, whatever the listing reached.
+    const [byUid] = await listPendingPurges(b as unknown as R2Bucket, last);
+    expect(byUid.uid).toBe(last);
+
+    // Each listing upgrades what it read, so the next one reaches the rest.
+    await listPendingPurges(b as unknown as R2Bucket);
+    const hits = await listPendingPurges(b as unknown as R2Bucket, `l${total - 1}@b.test`);
+    expect(hits.map((m) => m.uid)).toEqual([last]);
+  });
+
   it('still reads markers written before they carried metadata', async () => {
     const b = new FakeBucket();
     await b.put(
@@ -198,5 +255,54 @@ describe('deleted-user tombstones', () => {
     const b = new FakeBucket();
     await markUserDeleted(b as unknown as R2Bucket, 'user_1');
     expect(await isUserDeleted(b as unknown as R2Bucket, 'user_10')).toBe(false);
+  });
+});
+
+/**
+ * A finished deletion is not cleared at once: an upload admitted before the
+ * tombstone may still commit, and if its own cleanup fails nothing else
+ * would find the object. The marker settles, and the scheduled sweep clears
+ * the prefix once more before removing it.
+ */
+describe('settling deletions', () => {
+  const t0 = Date.parse('2026-12-04T00:00:00Z');
+
+  it('leaves the console list once settled, and returns if never swept', async () => {
+    const b = new FakeBucket();
+    await markPendingPurge(b as unknown as R2Bucket, 'u7', actor);
+    await settlePendingPurge(b as unknown as R2Bucket, 'u7', t0);
+
+    expect(await listPendingPurges(b as unknown as R2Bucket, '', t0 + 1000)).toEqual([]);
+    const overdue = await listPendingPurges(
+      b as unknown as R2Bucket,
+      '',
+      t0 + SETTLE_WINDOW_MS + 2 * 24 * 60 * 60 * 1000,
+    );
+    expect(overdue.map((m) => m.uid)).toEqual(['u7']);
+  });
+
+  it('sweeps a late upload whose own cleanup failed, then clears the marker', async () => {
+    const b = new FakeBucket();
+    await markPendingPurge(b as unknown as R2Bucket, 'u8', actor);
+    await settlePendingPurge(b as unknown as R2Bucket, 'u8', t0);
+    // Committed after the last sweep; its post-write delete never ran.
+    await b.put('users/u8/late.pdf', 'bytes');
+
+    expect(await finishSettledPurges(b as unknown as R2Bucket, t0 + 1000)).toBe(0);
+    expect(b.store.has('users/u8/late.pdf')).toBe(true);
+
+    expect(
+      await finishSettledPurges(b as unknown as R2Bucket, t0 + SETTLE_WINDOW_MS + 1),
+    ).toBe(1);
+    expect(b.store.has('users/u8/late.pdf')).toBe(false);
+    expect(b.store.has('config/pending-purges/u8.json')).toBe(false);
+  });
+
+  it('leaves unfinished deletions to the operator', async () => {
+    const b = new FakeBucket();
+    await markPendingPurge(b as unknown as R2Bucket, 'u9', actor);
+    await b.put('users/u9/kept.pdf', 'bytes');
+    expect(await finishSettledPurges(b as unknown as R2Bucket, t0 + 10 * SETTLE_WINDOW_MS)).toBe(0);
+    expect(b.store.has('users/u9/kept.pdf')).toBe(true);
   });
 });

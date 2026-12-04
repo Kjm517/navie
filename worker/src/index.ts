@@ -14,7 +14,7 @@
  */
 
 import { requireUid } from './auth';
-import { isUserDeleted } from './admin-data';
+import { finishSettledPurges, isUserDeleted } from './admin-data';
 import { handleAiGenerate, handleAiUsage } from './ai/gateway';
 import { handleAdmin } from './admin';
 import { handleAuthProxy } from './neon-auth-proxy';
@@ -92,6 +92,22 @@ const CORS_HEADERS: Record<string, string> = {
 };
 
 export default {
+  /**
+   * Cron (see `[triggers]` in wrangler.toml): finishes account deletions
+   * whose settle window has passed. See `settlePendingPurge`.
+   */
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    ctx.waitUntil(
+      finishSettledPurges(env.BUCKET).then((n) => {
+        if (n > 0) console.log(`Finished ${n} settled account deletion(s).`);
+      }),
+    );
+  },
+
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });

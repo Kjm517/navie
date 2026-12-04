@@ -1139,4 +1139,71 @@ void main() {
     expect(card.front, 'Theirs');
     expect(card.deckId, theirDeck);
   });
+
+  test('a malformed flashcard row is skipped, not fatal to the sync',
+      () async {
+    final now = DateTime.now();
+    cloud.flashcardDecks['deck-ok'] = RemoteRecord(
+      id: 'deck-ok',
+      data: const {'title': 'Fine'},
+      updatedAt: now,
+    );
+    cloud.flashcardDecks['deck-bad'] = RemoteRecord(
+      id: 'deck-bad',
+      data: const {'title': 42},
+      updatedAt: now,
+    );
+    cloud.flashcards['card-bad'] = RemoteRecord(
+      id: 'card-bad',
+      data: const {'deckId': 'deck-ok', 'front': 'Q', 'back': 'A', 'ease': 'x'},
+      updatedAt: now,
+    );
+    cloud.flashcards['card-ok'] = RemoteRecord(
+      id: 'card-ok',
+      data: const {'deckId': 'deck-ok', 'front': 'Q', 'back': 'A'},
+      updatedAt: now,
+    );
+
+    SyncStatus? last;
+    final sync = SyncEngine(
+      db: deviceB,
+      remote: cloud,
+      uid: 'user-1',
+      onStatus: (s) => last = s,
+    );
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    expect(last?.phase, isNot(SyncPhase.error));
+    final decks = await deviceB.select(deviceB.flashcardDecks).get();
+    expect(decks.map((d) => d.id), ['deck-ok']);
+    final cards = await deviceB.select(deviceB.flashcards).get();
+    expect(cards.map((c) => c.id), ['card-ok']);
+  });
+
+  test('a connectivity check that throws does not wedge later syncs',
+      () async {
+    var calls = 0;
+    final sync = SyncEngine(
+      db: deviceA,
+      remote: cloud,
+      uid: 'user-1',
+      isOnline: () async {
+        calls += 1;
+        if (calls == 1) throw StateError('platform channel failed');
+        return true;
+      },
+    );
+    addTearDown(sync.dispose);
+
+    await expectLater(sync.syncNow(), throwsStateError);
+    await deviceA.into(deviceA.documents).insert(DocumentsCompanion.insert(
+          id: 'doc-after',
+          type: DocumentType.notebook,
+          title: const Value('after'),
+          ownerUid: const Value('user-1'),
+        ));
+    await sync.syncNow();
+    expect(cloud.documents.containsKey('doc-after'), isTrue);
+  });
 }

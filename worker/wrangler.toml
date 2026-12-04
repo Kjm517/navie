@@ -10,6 +10,11 @@ compatibility_flags = ["nodejs_compat"]
 binding = "BUCKET"
 bucket_name = "notably-files"
 
+# Hourly: finishes account deletions once uploads that were already in
+# flight can no longer land (finishSettledPurges in src/admin-data.ts).
+[triggers]
+crons = ["17 * * * *"]
+
 [vars]
 # ---------------------------------------------------------------------------
 # Neon. Read the first two for your branch with:
