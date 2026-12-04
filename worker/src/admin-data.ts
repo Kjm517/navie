@@ -259,7 +259,7 @@ export async function listUsers(
   // source -- the R2 index entry and the identity are both gone -- so without
   // this the operator could not find them to retry.
   const byUid = new Map(rows.map((r) => [r.uid, r]));
-  for (const pending of await listPendingPurges(bucket)) {
+  for (const pending of await listPendingPurges(bucket, q)) {
     const existing = byUid.get(pending.uid);
     if (existing) {
       existing.pendingPurge = true;
@@ -495,7 +495,43 @@ export async function markPendingPurge(
   // Null when a marker appeared since the head: the earlier one stands.
   await bucket.put(pendingPurgeKey(uid), JSON.stringify(marker), {
     onlyIf: new Headers({ 'If-None-Match': '*' }),
+    // The same fields again as metadata, which `list` returns with the key:
+    // the console can then list and search every marker without one get
+    // per marker.
+    customMetadata: markerMetadata(marker),
   });
+}
+
+function markerMetadata(marker: PendingPurge): Record<string, string> {
+  const meta: Record<string, string> = {
+    uid: marker.uid,
+    since: marker.since,
+    actorUid: marker.actorUid,
+  };
+  if (marker.email) meta.email = marker.email;
+  if (marker.displayName) meta.displayName = marker.displayName;
+  return meta;
+}
+
+function markerFromMetadata(
+  meta: Record<string, string> | undefined,
+): PendingPurge | null {
+  if (!meta?.uid) return null;
+  return {
+    uid: meta.uid,
+    email: meta.email || undefined,
+    displayName: meta.displayName || undefined,
+    since: meta.since ?? '',
+    actorUid: meta.actorUid ?? '',
+  };
+}
+
+function markerMatches(marker: PendingPurge, q: string): boolean {
+  return (
+    marker.uid.toLowerCase().includes(q) ||
+    (marker.email?.toLowerCase().includes(q) ?? false) ||
+    (marker.displayName?.toLowerCase().includes(q) ?? false)
+  );
 }
 
 export async function clearPendingPurge(
@@ -506,33 +542,56 @@ export async function clearPendingPurge(
 }
 
 /**
- * The most markers one user-list request reads. Each is a separate R2 get,
- * and the list is rebuilt on every console search; past this many unfinished
- * deletions something systemic is wrong and the operator needs the logs, not
- * a page that times out.
+ * The most markers one listing returns, and the most legacy markers (written
+ * before markers carried metadata) it reads one get at a time. Past this
+ * many unfinished deletions something systemic is wrong and the operator
+ * needs the logs, not a page that times out.
  */
 export const MAX_PENDING_PURGES_LISTED = 200;
 const PENDING_PURGE_READ_CONCURRENCY = 16;
+/** Pages of 1000 keys: ten thousand markers, far past any real backlog. */
+const MAX_PENDING_PURGE_PAGES = 10;
 
+/**
+ * Unfinished deletions, filtered by [query] (uid, email or name) before the
+ * cap is applied.
+ *
+ * Filtering after a cap made any marker past the first 200 unreachable --
+ * even an exact uid search could not find it. Every marker's fields now come
+ * back with the listing itself, so the whole set is searched and only the
+ * result is bounded.
+ */
 export async function listPendingPurges(
   bucket: R2Bucket,
+  query = '',
 ): Promise<PendingPurge[]> {
-  const keys: string[] = [];
+  const q = query.trim().toLowerCase();
+  const found: PendingPurge[] = [];
+  const legacyKeys: string[] = [];
   let cursor: string | undefined;
+  let pages = 0;
   do {
-    const page = await bucket.list({ prefix: PENDING_PURGE_PREFIX, cursor, limit: 1000 });
+    const page = await bucket.list({
+      prefix: PENDING_PURGE_PREFIX,
+      cursor,
+      limit: 1000,
+      include: ['customMetadata'],
+    });
     for (const obj of page.objects) {
-      if (keys.length >= MAX_PENDING_PURGES_LISTED) break;
-      keys.push(obj.key);
+      const marker = markerFromMetadata(obj.customMetadata);
+      if (marker) {
+        if (!q || markerMatches(marker, q)) found.push(marker);
+      } else if (legacyKeys.length < MAX_PENDING_PURGES_LISTED) {
+        legacyKeys.push(obj.key);
+      }
     }
+    pages += 1;
     cursor =
-      page.truncated && keys.length < MAX_PENDING_PURGES_LISTED
-        ? page.cursor
-        : undefined;
+      page.truncated && pages < MAX_PENDING_PURGE_PAGES ? page.cursor : undefined;
   } while (cursor);
 
-  // Read in parallel, a bounded number at a time: one get per marker in
-  // series made the user list slower with every failed deletion.
+  // Markers from before the metadata: read in parallel, a bounded number at
+  // a time.
   const read = async (key: string): Promise<PendingPurge | null> => {
     const body = await bucket.get(key);
     if (!body) return null;
@@ -544,14 +603,15 @@ export async function listPendingPurges(
       return null;
     }
   };
-  const out: PendingPurge[] = [];
-  for (let i = 0; i < keys.length; i += PENDING_PURGE_READ_CONCURRENCY) {
+  for (let i = 0; i < legacyKeys.length; i += PENDING_PURGE_READ_CONCURRENCY) {
     const batch = await Promise.all(
-      keys.slice(i, i + PENDING_PURGE_READ_CONCURRENCY).map(read),
+      legacyKeys.slice(i, i + PENDING_PURGE_READ_CONCURRENCY).map(read),
     );
-    for (const marker of batch) if (marker) out.push(marker);
+    for (const marker of batch) {
+      if (marker && (!q || markerMatches(marker, q))) found.push(marker);
+    }
   }
-  return out;
+  return found.slice(0, MAX_PENDING_PURGES_LISTED);
 }
 
 const DELETED_USER_PREFIX = 'config/deleted-users/';
@@ -583,23 +643,32 @@ export async function isUserDeleted(
   return (await bucket.head(deletedUserKey(uid))) !== null;
 }
 
+/** Deletes every object under `users/{uid}/`; returns how many. */
+export async function sweepUserPrefix(
+  bucket: R2Bucket,
+  uid: string,
+): Promise<number> {
+  const prefix = `users/${uid}/`;
+  let deleted = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix, cursor, limit: 1000 });
+    for (const obj of page.objects) {
+      await bucket.delete(obj.key);
+      deleted += 1;
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return deleted;
+}
+
 /** Delete all R2 objects under users/{uid}/ and drop the index entry. */
 export async function deleteUserData(
   bucket: R2Bucket,
   uid: string,
   actor: { uid: string; email?: string },
 ): Promise<{ deletedObjects: number }> {
-  const prefix = `users/${uid}/`;
-  let deletedObjects = 0;
-  let cursor: string | undefined;
-  do {
-    const page = await bucket.list({ prefix, cursor, limit: 1000 });
-    for (const obj of page.objects) {
-      await bucket.delete(obj.key);
-      deletedObjects += 1;
-    }
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
+  const deletedObjects = await sweepUserPrefix(bucket, uid);
 
   const index = await readJson<UsersIndex>(bucket, USERS_INDEX_KEY, { users: {} });
   if (index.users[uid]) {

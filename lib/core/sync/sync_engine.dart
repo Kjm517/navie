@@ -86,11 +86,18 @@ class SyncEngine {
   /// restart forever on "Downloading file…".
   bool _missedUpdate = false;
 
-  /// Set by a pull that had to skip a record it will be able to take later
-  /// (a card whose deck has not arrived). The run then leaves
-  /// [_lastSyncedAt] where it was, so the next pull asks for that record
-  /// again; advancing past it lost the card for good once its deck arrived.
-  bool _holdCursor = false;
+  /// Cards pulled before their deck had arrived, kept to be applied on a
+  /// later pull.
+  ///
+  /// The cursor moves on regardless. Holding it instead did not work: a
+  /// full pull can fetch a card older than the cursor it then leaves in
+  /// place, so the next incremental pull could not ask for that card again,
+  /// and a card whose deck never arrives held the cursor -- and made every
+  /// other collection replay its changes -- forever. Kept in memory like the
+  /// cursor itself: a restart starts from a full pull, which fetches them
+  /// anyway. Bounded, so an orphan card cannot grow it without limit.
+  final Map<String, RemoteRecord> _cardsAwaitingDeck = {};
+  static const _maxCardsAwaitingDeck = 2000;
 
   /// Last progress fraction emitted — reused when tagging a file download.
   double _lastProgress = 0;
@@ -298,11 +305,14 @@ class SyncEngine {
       _emit(_pausedStatus);
       return;
     }
+    // Claimed before the first await. Claimed after `_online()`, two calls
+    // made during that await both passed the guard and ran at once.
+    _running = true;
     if (!await _online()) {
+      _running = false;
       _emit(_offlineStatus);
       return;
     }
-    _running = true;
     _inkPagesPushedThisRun.clear();
     if (_files != null && !_files.enabled) {
       debugPrint(
@@ -316,11 +326,10 @@ class SyncEngine {
     // skips anything that landed during a long pull — the other device's
     // PDF import is the usual casualty.
     final startedAt = DateTime.now();
-    _holdCursor = false;
     try {
       await _push(full: full);
       final missingFiles = await _pull(full: full);
-      if (!_holdCursor) _lastSyncedAt = startedAt;
+      _lastSyncedAt = startedAt;
       final pendingUploads = await _pendingFileUploadCount();
       final pendingDownloads = missingFiles.length;
       final pendingPages = await _pendingDirtyPageCount();
@@ -584,7 +593,7 @@ class SyncEngine {
             'sourceLabel': d.sourceLabel,
             'cardCount': d.cardCount,
             'generated': d.generated,
-            'createdAt': d.createdAt.toIso8601String(),
+            'createdAt': d.createdAt.toUtc().toIso8601String(),
           },
         ),
     ]);
@@ -624,8 +633,12 @@ class SyncEngine {
             'intervalDays': c.intervalDays,
             'repetitions': c.repetitions,
             'lapses': c.lapses,
-            'dueAt': c.dueAt?.toIso8601String(),
-            'lastReviewedAt': c.lastReviewedAt?.toIso8601String(),
+            // UTC, with its `Z`. Drift reads these back as local times, and
+            // a local time serialises with no offset: a card due at 09:00 in
+            // UTC-5 arrived on a UTC device as due at 09:00 UTC, five hours
+            // early.
+            'dueAt': c.dueAt?.toUtc().toIso8601String(),
+            'lastReviewedAt': c.lastReviewedAt?.toUtc().toIso8601String(),
           },
         ),
     ]);
@@ -669,11 +682,15 @@ class SyncEngine {
   /// Unlike a quiz attempt, a deck whose source document is missing is still
   /// inserted: `documentId` is nullable by design, because months of review
   /// history outlives the PDF it came from.
-  Future<void> _pullFlashcardDecks(DateTime? since) async {
+  ///
+  /// Returns the ids of the decks it wrote, whose stored card count
+  /// [_reconcileCardCounts] then checks.
+  Future<Set<String>> _pullFlashcardDecks(DateTime? since) async {
     final records = await _remote.fetchChanged(
       RemoteCollection.flashcardDecks,
       since: since,
     );
+    final written = <String>{};
     for (final record in records) {
       // Only link a document this device actually has; a dangling id would
       // fail the foreign key and take the whole pull down with it.
@@ -735,8 +752,10 @@ class SyncEngine {
                 remoteUpdatedAt: Value(record.updatedAt),
               ),
             );
+        written.add(record.id);
       });
     }
+    return written;
   }
 
   /// Brings cards down, schedule and all.
@@ -746,15 +765,24 @@ class SyncEngine {
   /// account's deck on a shared device.
   ///
   /// A card whose deck has not arrived yet is skipped rather than inserted
-  /// against a missing row, and the run holds the sync cursor so the next
-  /// pull asks for it again. Decks are pulled first in the same run, so this
-  /// is rare -- but advancing past it lost the card permanently.
-  Future<void> _pullFlashcards(DateTime? since) async {
-    final records = await _remote.fetchChanged(
+  /// against a missing row, and kept in [_cardsAwaitingDeck] for the next
+  /// pull. Decks are pulled first in the same run, so this is rare -- but
+  /// dropping it lost the card permanently.
+  ///
+  /// Returns the ids of the decks whose cards it wrote.
+  Future<Set<String>> _pullFlashcards(DateTime? since) async {
+    final fetched = await _remote.fetchChanged(
       RemoteCollection.flashcards,
       since: since,
     );
-    for (final record in records) {
+    // Fetched copies first: they are at least as new as a queued one.
+    final byId = <String, RemoteRecord>{
+      ..._cardsAwaitingDeck,
+      for (final r in fetched) r.id: r,
+    };
+    _cardsAwaitingDeck.clear();
+    final touchedDecks = <String>{};
+    for (final record in byId.values) {
       final deckId = record.data['deckId'] as String?;
       if (deckId == null) continue;
 
@@ -771,6 +799,15 @@ class SyncEngine {
         final local = await (_db.select(
           _db.flashcards,
         )..where((c) => c.id.equals(record.id))).getSingleOrNull();
+        // The card already here may sit in another account's deck. Replacing
+        // it by id would move it into this account's deck, whatever deck the
+        // incoming row names.
+        if (local != null && local.deckId != deckId) {
+          final localDeck = await (_db.select(
+            _db.flashcardDecks,
+          )..where((d) => d.id.equals(local.deckId))).getSingleOrNull();
+          if (localDeck != null && localDeck.ownerUid != uid) return false;
+        }
         if (local != null &&
             !remoteWins(
               localUpdatedAt: local.updatedAt,
@@ -812,9 +849,43 @@ class SyncEngine {
                 remoteUpdatedAt: Value(record.updatedAt),
               ),
             );
+        touchedDecks.add(deckId);
+        if (local != null) touchedDecks.add(local.deckId);
         return false;
       });
-      if (deckMissing) _holdCursor = true;
+      if (deckMissing && _cardsAwaitingDeck.length < _maxCardsAwaitingDeck) {
+        _cardsAwaitingDeck[record.id] = record;
+      }
+    }
+    return touchedDecks;
+  }
+
+  /// Sets each deck's stored `cardCount` from the live cards it now holds.
+  ///
+  /// The count travels with the deck, and two devices that each add a card
+  /// offline both upload "one more than before": once the cards merge by id
+  /// the deck holds three while the count says two. Recounted locally after
+  /// the pull instead. Neither dirty nor re-stamped -- the count is derived,
+  /// and every device that pulls the same cards arrives at the same number,
+  /// so replicating it again would only bounce it between devices.
+  Future<void> _reconcileCardCounts(Set<String> deckIds) async {
+    for (final deckId in deckIds) {
+      final count = _db.flashcards.id.count();
+      final query = _db.selectOnly(_db.flashcards)
+        ..addColumns([count])
+        ..where(
+          _db.flashcards.deckId.equals(deckId) &
+              _db.flashcards.deletedAt.isNull(),
+        );
+      final live = (await query.getSingle()).read(count) ?? 0;
+      await (_db.update(_db.flashcardDecks)
+            ..where(
+              (d) =>
+                  d.id.equals(deckId) &
+                  d.ownerUid.equals(uid) &
+                  d.cardCount.equals(live).not(),
+            ))
+          .write(FlashcardDecksCompanion(cardCount: Value(live)));
     }
   }
 
@@ -1329,8 +1400,9 @@ class SyncEngine {
     _emitProgress(0.92, 'Downloading quizzes…');
     await _pullQuizzes(since);
     _emitProgress(0.95, 'Downloading flashcards…');
-    await _pullFlashcardDecks(since);
-    await _pullFlashcards(since);
+    final decksTouched = await _pullFlashcardDecks(since);
+    decksTouched.addAll(await _pullFlashcards(since));
+    await _reconcileCardCounts(decksTouched);
     // Last, because it is the slowest and depends on everything above having
     // told us which files this device is missing.
     return _drainPendingDownloads();

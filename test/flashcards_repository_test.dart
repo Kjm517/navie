@@ -1,4 +1,4 @@
-import 'package:drift/drift.dart' show Value;
+import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:notably/core/db/database.dart';
@@ -96,6 +96,18 @@ void main() {
       final cards = await repo.cardsIn(id);
       expect(cards.map((c) => c.front), ['Q1', 'Q2', 'New']);
       expect(cards.last.orderIndex, 3);
+    });
+
+    test('cards cannot be added to a deleted deck', () async {
+      final id = await repo.createDeck(title: 'Deck', cards: draft(1));
+      await repo.deleteDeck(id);
+
+      await repo.addCards(id, draft(2));
+
+      final live = await (db.select(db.flashcards)
+            ..where((c) => c.deckId.equals(id) & c.deletedAt.isNull()))
+          .get();
+      expect(live, isEmpty);
     });
 
     test('adding an empty list is a no-op, not an empty transaction',
@@ -326,10 +338,13 @@ void main() {
       await b.deleteCard(aCard.id);
       await b.addCards(aDeck, draft(1));
       await b.renameDeck(aDeck, 'renamed');
-      final reviewed = await b.recordReview(aCard, ReviewGrade.good);
+      // Reported, not returned unchanged: the study screen would count it.
+      await expectLater(
+        b.recordReview(aCard, ReviewGrade.good),
+        throwsA(isA<ReviewNotRecorded>()),
+      );
       await b.deleteDeck(aDeck);
 
-      expect(reviewed, aCard);
       final after = await a.cardsIn(aDeck);
       expect(after, hasLength(2));
       expect(after.first.front, aCard.front);

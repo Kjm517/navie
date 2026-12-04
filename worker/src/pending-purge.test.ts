@@ -16,17 +16,20 @@ import {
  */
 class FakeBucket {
   readonly store = new Map<string, string>();
+  readonly meta = new Map<string, Record<string, string>>();
   gets = 0;
 
   async put(
     key: string,
     value: string,
-    opts?: { onlyIf?: Headers },
+    opts?: { onlyIf?: Headers; customMetadata?: Record<string, string> },
   ): Promise<object | null> {
     if (opts?.onlyIf?.get('If-None-Match') === '*' && this.store.has(key)) {
       return null;
     }
     this.store.set(key, value);
+    if (opts?.customMetadata) this.meta.set(key, opts.customMetadata);
+    else this.meta.delete(key);
     return {};
   }
 
@@ -43,16 +46,26 @@ class FakeBucket {
 
   async delete(key: string): Promise<void> {
     this.store.delete(key);
+    this.meta.delete(key);
   }
 
-  async list(opts: { prefix: string; limit?: number; cursor?: string }) {
+  async list(opts: {
+    prefix: string;
+    limit?: number;
+    cursor?: string;
+    include?: string[];
+  }) {
     const all = [...this.store.keys()]
       .filter((k) => k.startsWith(opts.prefix))
       .sort();
     const start = opts.cursor ? Number(opts.cursor) : 0;
     const end = start + (opts.limit ?? 1000);
+    const withMeta = opts.include?.includes('customMetadata') ?? false;
     return {
-      objects: all.slice(start, end).map((key) => ({ key })),
+      objects: all.slice(start, end).map((key) => ({
+        key,
+        customMetadata: withMeta ? this.meta.get(key) : undefined,
+      })),
       truncated: end < all.length,
       cursor: String(end),
     };
@@ -120,7 +133,7 @@ describe('pending purge markers', () => {
     expect(marker.since).toBe('then');
   });
 
-  it('bounds how many markers one listing reads', async () => {
+  it('lists from metadata, bounded, without a get per marker', async () => {
     const b = new FakeBucket();
     for (let i = 0; i < MAX_PENDING_PURGES_LISTED + 50; i++) {
       await markPendingPurge(b as unknown as R2Bucket, `bulk_${i}`, actor);
@@ -128,7 +141,33 @@ describe('pending purge markers', () => {
     b.gets = 0;
     const markers = await listPendingPurges(b as unknown as R2Bucket);
     expect(markers).toHaveLength(MAX_PENDING_PURGES_LISTED);
-    expect(b.gets).toBeLessThanOrEqual(MAX_PENDING_PURGES_LISTED + 1);
+    expect(b.gets).toBe(0);
+  });
+
+  it('finds a marker past the listing bound by search', async () => {
+    const b = new FakeBucket();
+    for (let i = 0; i < MAX_PENDING_PURGES_LISTED + 50; i++) {
+      await markPendingPurge(b as unknown as R2Bucket, `bulk_${i}`, actor, {
+        email: `person${i}@b.test`,
+      });
+    }
+    const unsearched = await listPendingPurges(b as unknown as R2Bucket);
+    // Keys list in byte order, so bulk_99 is the last marker of all.
+    const late = 'person99@b.test';
+    expect(unsearched.some((m) => m.email === late)).toBe(false);
+
+    const hits = await listPendingPurges(b as unknown as R2Bucket, late);
+    expect(hits.map((m) => m.email)).toEqual([late]);
+  });
+
+  it('still reads markers written before they carried metadata', async () => {
+    const b = new FakeBucket();
+    await b.put(
+      'config/pending-purges/legacy.json',
+      JSON.stringify({ uid: 'legacy', email: 'old@b.test', since: 'then', actorUid: 'x' }),
+    );
+    const [marker] = await listPendingPurges(b as unknown as R2Bucket, 'old@');
+    expect(marker.uid).toBe('legacy');
   });
 
   it('cannot be steered outside its prefix by the uid', async () => {

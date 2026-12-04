@@ -4,6 +4,20 @@ import 'package:uuid/uuid.dart';
 import '../../core/db/database.dart';
 import 'srs.dart';
 
+/// A review that was not written: the card is gone, or belongs to another
+/// account than the one now signed in.
+///
+/// Thrown rather than returning the card unchanged, which the study screen
+/// could not tell from a saved answer -- it counted, and re-queued, answers
+/// that were never stored.
+class ReviewNotRecorded implements Exception {
+  const ReviewNotRecorded();
+
+  @override
+  String toString() =>
+      'That card is no longer in this account. Reopen the deck to continue.';
+}
+
 /// A card the user is about to write, before it has an id.
 class DraftCard {
   const DraftCard({
@@ -145,7 +159,10 @@ class FlashcardsRepository {
     if (cards.isEmpty) return;
     final now = DateTime.now();
     await _db.transaction(() async {
-      if (await deck(deckId) == null) return;
+      // A deleted deck's tombstone still matches [deck]; a live card under
+      // it would be hidden from the list yet read, and synced, as live.
+      final target = await deck(deckId);
+      if (target == null || target.deletedAt != null) return;
       await _insertCards(
         deckId,
         cards,
@@ -241,7 +258,11 @@ class FlashcardsRepository {
     if (card == null) return;
 
     await _db.transaction(() async {
-      await (_db.update(_db.flashcards)..where((c) => c.id.equals(cardId)))
+      // The owner predicate is on the write itself, so the check and the
+      // tombstone are one statement: if the deck changed hands since the
+      // read above, this matches nothing.
+      await (_db.update(_db.flashcards)
+            ..where((c) => c.id.equals(cardId) & _cardOwned(c)))
           .write(
         FlashcardsCompanion(
           deletedAt: Value(now),
@@ -317,9 +338,9 @@ class FlashcardsRepository {
   /// lapse and the reduced ease the first answer had just saved. Returns the
   /// card as now stored, for the caller to re-queue.
   ///
-  /// A card that is not this account's -- or no longer exists -- is returned
-  /// unchanged and nothing is written: scheduling from the caller's copy
-  /// would write a row this account does not own.
+  /// A card that is not this account's -- or no longer exists -- throws
+  /// [ReviewNotRecorded] and nothing is written: scheduling from the
+  /// caller's copy would write a row this account does not own.
   Future<Flashcard> recordReview(
     Flashcard card,
     ReviewGrade grade, {
@@ -327,7 +348,7 @@ class FlashcardsRepository {
   }) {
     return _db.transaction(() async {
       final current = await _ownedCard(card.id);
-      if (current == null) return card;
+      if (current == null) throw const ReviewNotRecorded();
       final next = applyReview(srsStateOf(current), grade, now: now);
       final updated = current.copyWith(
         ease: next.ease,

@@ -25,6 +25,7 @@ import {
   markPendingPurge,
   clearPendingPurge,
   markUserDeleted,
+  sweepUserPrefix,
   removeTeamMember,
   setSubscription,
   updateBugStatus,
@@ -235,6 +236,12 @@ export async function handleAdmin(
     // its notes still sit in Postgres. Only `deleted` clears the marker.
     const authDeleted = identity.deleted;
     const authError = identity.error;
+    // A second sweep of the files, after the identity and rows calls. An
+    // upload admitted before the tombstone could still be committing during
+    // the first sweep; by now it has had those round trips to land, and the
+    // upload path's own post-write check covers the rest. Before the marker
+    // is cleared, so an error here leaves the deletion retryable.
+    const lateObjects = authDeleted ? await sweepUserPrefix(env.BUCKET, uid) : 0;
     if (authDeleted) await clearPendingPurge(env.BUCKET, uid);
 
     return json({
@@ -242,7 +249,7 @@ export async function handleAdmin(
       // reporting one let the console say "Deleted" for an account whose rows
       // are still in Postgres.
       ok: authDeleted,
-      deletedObjects: result.deletedObjects,
+      deletedObjects: result.deletedObjects + lateObjects,
       authDeleted,
       identityDeleted: identity.identityDeleted,
       authError: authDeleted ? null : authError ?? null,

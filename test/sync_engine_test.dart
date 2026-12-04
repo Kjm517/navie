@@ -1011,8 +1011,8 @@ void main() {
 
   test('a card that arrives before its deck is taken on a later pull',
       () async {
-    // Both written an hour ago: older than any incremental window, so only
-    // a held cursor brings them back.
+    // The card was written an hour ago: older than any incremental window,
+    // so the next pull will not fetch it again -- only the queue keeps it.
     final then = DateTime.now().subtract(const Duration(hours: 1));
     cloud.flashcards['card-early'] = RemoteRecord(
       id: 'card-early',
@@ -1028,7 +1028,7 @@ void main() {
     cloud.flashcardDecks['deck-late'] = RemoteRecord(
       id: 'deck-late',
       data: const {'title': 'Late'},
-      updatedAt: then,
+      updatedAt: DateTime.now(),
     );
     await sync.syncNow();
 
@@ -1061,5 +1061,82 @@ void main() {
     expect(deck.ownerUid, 'user-2');
     expect(deck.title, 'Theirs');
     expect(await deviceB.select(deviceB.flashcards).get(), isEmpty);
+  });
+
+  test('review times upload in UTC', () async {
+    final repo = FlashcardsRepository(deviceA, ownerUid: 'user-1');
+    final deckId = await repo.createDeck(
+      title: 'Deck',
+      cards: const [DraftCard(front: 'Q', back: 'A')],
+    );
+    await repo.recordReview(
+      (await repo.cardsIn(deckId)).single,
+      ReviewGrade.good,
+    );
+
+    final sync = engine(deviceA);
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    final data = cloud.flashcards.values.single.data;
+    expect(data['dueAt'] as String, endsWith('Z'));
+    expect(data['lastReviewedAt'] as String, endsWith('Z'));
+  });
+
+  test('a deck counts the cards it holds after a merge', () async {
+    final now = DateTime.now();
+    cloud.flashcardDecks['deck-m'] = RemoteRecord(
+      id: 'deck-m',
+      // Each device uploaded "one more than before".
+      data: const {'title': 'Merged', 'cardCount': 2},
+      updatedAt: now,
+    );
+    for (final id in ['c1', 'c2', 'c3']) {
+      cloud.flashcards[id] = RemoteRecord(
+        id: id,
+        data: const {'deckId': 'deck-m', 'front': 'Q', 'back': 'A'},
+        updatedAt: now,
+      );
+    }
+
+    final sync = engine(deviceB);
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    final deck = await (deviceB.select(deviceB.flashcardDecks)
+          ..where((d) => d.id.equals('deck-m')))
+        .getSingle();
+    expect(deck.cardCount, 3);
+    expect(deck.dirty, isFalse);
+  });
+
+  test("a pulled card does not take over another account's cached card",
+      () async {
+    final other = FlashcardsRepository(deviceB, ownerUid: 'user-2');
+    final theirDeck = await other.createDeck(
+      title: 'Theirs',
+      cards: const [DraftCard(front: 'Theirs', back: 'A')],
+    );
+    final theirCard = (await other.cardsIn(theirDeck)).single;
+
+    final now = DateTime.now().add(const Duration(minutes: 1));
+    cloud.flashcardDecks['mine'] = RemoteRecord(
+      id: 'mine',
+      data: const {'title': 'Mine'},
+      updatedAt: now,
+    );
+    cloud.flashcards[theirCard.id] = RemoteRecord(
+      id: theirCard.id,
+      data: const {'deckId': 'mine', 'front': 'Replaced', 'back': 'B'},
+      updatedAt: now,
+    );
+
+    final sync = engine(deviceB);
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    final card = (await other.cardsIn(theirDeck)).single;
+    expect(card.front, 'Theirs');
+    expect(card.deckId, theirDeck);
   });
 }
