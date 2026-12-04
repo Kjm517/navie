@@ -38,10 +38,12 @@ class SyncEngine {
     FileSync? files,
     this.onStatus,
     Future<bool> Function()? isOnline,
+    @visibleForTesting int maxCardsAwaitingDeck = 2000,
   }) : _db = db,
        _remote = remote,
        _files = files,
-       _isOnline = isOnline;
+       _isOnline = isOnline,
+       _maxCardsAwaitingDeck = maxCardsAwaitingDeck;
 
   /// Account this engine syncs for. Pulled documents are tagged with it so
   /// they stay hidden from other accounts on the same device.
@@ -97,7 +99,12 @@ class SyncEngine {
   /// cursor itself: a restart starts from a full pull, which fetches them
   /// anyway. Bounded, so an orphan card cannot grow it without limit.
   final Map<String, RemoteRecord> _cardsAwaitingDeck = {};
-  static const _maxCardsAwaitingDeck = 2000;
+  final int _maxCardsAwaitingDeck;
+
+  /// Set when a card whose deck is missing could not be queued because the
+  /// queue was full. That card is then only reachable by a full pull, so the
+  /// next run makes one instead of leaving it to a restart or a refresh.
+  bool _cardQueueOverflowed = false;
 
   /// Last progress fraction emitted — reused when tagging a file download.
   double _lastProgress = 0;
@@ -337,9 +344,20 @@ class SyncEngine {
     // skips anything that landed during a long pull — the other device's
     // PDF import is the usual casualty.
     final startedAt = DateTime.now();
+    // Taken now and cleared only once this run's pull succeeds -- a failed
+    // run keeps it for the next one, and an overflow during this run sets it
+    // again for the run after.
+    final recoverDroppedCards = _cardQueueOverflowed;
+    _cardQueueOverflowed = false;
     try {
       await _push(full: full);
-      final missingFiles = await _pull(full: full);
+      final List<_MissingAsset> missingFiles;
+      try {
+        missingFiles = await _pull(full: full || recoverDroppedCards);
+      } catch (_) {
+        if (recoverDroppedCards) _cardQueueOverflowed = true;
+        rethrow;
+      }
       _lastSyncedAt = startedAt;
       final pendingUploads = await _pendingFileUploadCount();
       final pendingDownloads = missingFiles.length;
@@ -900,6 +918,8 @@ class SyncEngine {
       } else if (_cardsAwaitingDeck.containsKey(record.id) ||
           _cardsAwaitingDeck.length < _maxCardsAwaitingDeck) {
         _cardsAwaitingDeck[record.id] = record;
+      } else {
+        _cardQueueOverflowed = true;
       }
     }
     return touchedDecks;

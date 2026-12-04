@@ -232,6 +232,15 @@ export async function listUsers(
   authHits: Array<{ id: string; email?: string; displayName?: string }> = [],
 ): Promise<AdminUserRow[]> {
   const q = query.trim().toLowerCase();
+  // Started alongside the user rows, not after them, and allowed to fail on
+  // its own: a broken or slow pending-deletion backlog must not take the
+  // whole user search down with it -- that search is how staff reach the
+  // backlog to clear it. The query is passed as typed: an exact uid is also
+  // looked up by R2 key, and keys are case-sensitive.
+  const pendingPurges = listPendingPurges(bucket, query).catch((e) => {
+    console.error('Listing unfinished deletions failed:', e);
+    return [] as PendingPurge[];
+  });
   const rows = await loadUserRows(bucket);
   if (authHits.length > 0) {
     const byUid = new Map(rows.map((r) => [r.uid, r]));
@@ -259,9 +268,7 @@ export async function listUsers(
   // source -- the R2 index entry and the identity are both gone -- so without
   // this the operator could not find them to retry.
   const byUid = new Map(rows.map((r) => [r.uid, r]));
-  // The query as typed, not lowercased: an exact uid is also looked up by
-  // R2 key, and keys are case-sensitive.
-  for (const pending of await listPendingPurges(bucket, query)) {
+  for (const pending of await pendingPurges) {
     const existing = byUid.get(pending.uid);
     if (existing) {
       existing.pendingPurge = true;
@@ -748,8 +755,7 @@ export async function listPendingPurges(
           q &&
           !found.has(marker.uid) &&
           obj.customMetadata?.clipped === '1' &&
-          needsOperator(marker, now) &&
-          clippedKeys.length < MAX_PENDING_PURGES_LISTED
+          needsOperator(marker, now)
         ) {
           clippedKeys.push(obj.key);
         }
@@ -778,8 +784,16 @@ export async function listPendingPurges(
     for (const marker of batch) if (marker) consider(marker);
   }
 
+  // Every clipped candidate is checked, in bounded batches, until the
+  // result is full. A fixed cap on candidates meant a match after the first
+  // 200 was never read, and repeating the search reread the same 200.
+  // Clipping needs a name or email over 256 characters, so this set is small.
   const readFull = async (key: string) => (await readMarker(bucket, key))?.marker;
-  for (let i = 0; i < clippedKeys.length; i += PENDING_PURGE_READ_CONCURRENCY) {
+  for (
+    let i = 0;
+    i < clippedKeys.length && found.size < MAX_PENDING_PURGES_LISTED;
+    i += PENDING_PURGE_READ_CONCURRENCY
+  ) {
     const batch = await Promise.all(
       clippedKeys.slice(i, i + PENDING_PURGE_READ_CONCURRENCY).map(readFull),
     );

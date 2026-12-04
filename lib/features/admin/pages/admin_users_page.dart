@@ -234,7 +234,11 @@ class _AdminUsersPageState extends ConsumerState<AdminUsersPage> {
         // operator looking in exactly the wrong place.
         final String message;
         if (result.authDeleted) {
-          message = 'Deleted $label.';
+          // Login and data are gone; the last sweep of their files runs on
+          // the Worker's hourly schedule, after any upload already in flight
+          // can have landed. Said so, rather than implied to be instant.
+          message = 'Deleted $label. A final sweep of their files runs '
+              'within the next two hours.';
         } else if (result.identityDeleted) {
           message = 'Partly deleted $label: the login is gone, but their '
               'data could not be cleared. Delete again to finish.';

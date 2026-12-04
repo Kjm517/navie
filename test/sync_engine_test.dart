@@ -1249,4 +1249,36 @@ void main() {
     final cards = await deviceB.select(deviceB.flashcards).get();
     expect(cards.map((c) => c.id), ['card-q']);
   });
+
+  test('a card dropped from a full retry queue comes back by a full pull',
+      () async {
+    final then = DateTime.now().subtract(const Duration(hours: 1));
+    for (final id in ['card-1', 'card-2']) {
+      cloud.flashcards[id] = RemoteRecord(
+        id: id,
+        data: const {'deckId': 'deck-late', 'front': 'Q', 'back': 'A'},
+        updatedAt: then,
+      );
+    }
+    final sync = SyncEngine(
+      db: deviceB,
+      remote: cloud,
+      uid: 'user-1',
+      maxCardsAwaitingDeck: 1,
+    );
+    addTearDown(sync.dispose);
+    await sync.syncNow();
+
+    cloud.flashcardDecks['deck-late'] = RemoteRecord(
+      id: 'deck-late',
+      data: const {'title': 'Late'},
+      updatedAt: DateTime.now(),
+    );
+    // Incremental: neither card is in its window. One was queued; the other
+    // could not be, and only the full pull this run makes brings it back.
+    await sync.syncNow();
+
+    final cards = await deviceB.select(deviceB.flashcards).get();
+    expect(cards.map((c) => c.id).toSet(), {'card-1', 'card-2'});
+  });
 }

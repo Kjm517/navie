@@ -46,9 +46,11 @@ import {
 } from './admins-db';
 import { deleteAdminAsOwner, findAuthUserById } from './neon-sql';
 import {
+  canManageAuthUsers,
   createNeonUser,
   searchAuthUsers,
   updateNeonUserProfile,
+  verifyOwnerConnectionBranch,
 } from './neon-auth-admin';
 import {
   deleteVoucherAdmin,
@@ -202,6 +204,15 @@ export async function handleAdmin(
     if (!uid) return json({ error: 'uid is required.' }, 400);
     if (uid === actor.uid) {
       return json({ error: 'You cannot delete your own account from here.' }, 400);
+    }
+
+    // Before anything is touched: the identity and the rows are deleted
+    // through two separately configured targets, and they must be the same
+    // branch. Only when the Worker can manage logins at all -- without the
+    // API key the identity half reports its own configuration error.
+    if (canManageAuthUsers(env)) {
+      const branch = await verifyOwnerConnectionBranch(env);
+      if (!branch.ok) return json({ ok: false, error: branch.error }, 409);
     }
 
     // Contact details while the identity still exists. The R2 index only

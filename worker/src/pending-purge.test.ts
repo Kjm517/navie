@@ -254,6 +254,36 @@ describe('pending purge markers', () => {
     expect(hits.map((m) => m.uid)).toEqual(['u6']);
   });
 
+  it('finds a clipped name after more than the bound of clipped misses', async () => {
+    const b = new FakeBucket();
+    for (let i = 0; i < MAX_PENDING_PURGES_LISTED + 20; i++) {
+      await markPendingPurge(b as unknown as R2Bucket, `clip_${String(i).padStart(3, '0')}`, actor, {
+        displayName: `${'b'.repeat(300)}Other${i}`,
+      });
+    }
+    // Sorts after every miss above.
+    await markPendingPurge(b as unknown as R2Bucket, 'zz_last', actor, {
+      displayName: `${'b'.repeat(300)}Needle`,
+    });
+    const hits = await listPendingPurges(b as unknown as R2Bucket, 'needle');
+    expect(hits.map((m) => m.uid)).toEqual(['zz_last']);
+  });
+
+  it('lets user search succeed when the deletion backlog cannot be read', async () => {
+    const b = new FakeBucket();
+    await b.put(
+      'config/users-index.json',
+      JSON.stringify({ users: { u1: { uid: 'u1', email: 'a@b.test', lastSeenAt: '' } } }),
+    );
+    const list = b.list.bind(b);
+    b.list = async (opts) => {
+      if (opts.prefix.startsWith('config/pending-purges/')) throw new Error('R2 unavailable');
+      return list(opts);
+    };
+    const rows = await listUsers(b as unknown as R2Bucket, 'a@b');
+    expect(rows.map((r) => r.uid)).toEqual(['u1']);
+  });
+
   it('still reads markers written before they carried metadata', async () => {
     const b = new FakeBucket();
     await b.put(
