@@ -74,7 +74,23 @@ export async function getAdminRole(
     throw new Error(`admins lookup failed (${res.status}): ${text}`);
   }
   const rows = (await res.json()) as Array<{ user_id: string; role?: string }>;
-  return rows[0]?.role ?? (rows.length > 0 ? 'admin' : null);
+  const role = rows[0]?.role ?? (rows.length > 0 ? 'admin' : null);
+  if (role === 'admin') return role;
+
+  // No admin row, but the Role in Neon Console may still make this person an
+  // admin. public.is_admin() is the one place that rule lives (neon/schema.sql).
+  // The uid is passed explicitly: left out, the function would check whoever
+  // owns the token, not [uid].
+  const rpc = await fetch(`${restBase(env)}/rpc/is_admin`, {
+    method: 'POST',
+    headers: restHeaders(token),
+    body: JSON.stringify({ uid }),
+  });
+  if (!rpc.ok) {
+    const text = await rpc.text();
+    throw new Error(`is_admin check failed (${rpc.status}): ${text}`);
+  }
+  return (await rpc.json()) === true ? 'admin' : role;
 }
 
 export async function isUserAdmin(

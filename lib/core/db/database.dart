@@ -163,8 +163,35 @@ class AppDatabase extends _$AppDatabase {
         },
         beforeOpen: (details) async {
           await customStatement('PRAGMA foreign_keys = ON');
+          if (!details.wasCreated) await createMissingTables();
         },
       );
+
+  /// Creates every table this schema declares that the file does not have,
+  /// and returns their names.
+  ///
+  /// The upgrade steps above trust `user_version`. A file whose version got
+  /// ahead of its tables -- written by a different build of the app on the
+  /// same origin (two branches served on localhost:5000 share one browser
+  /// database), or by an upgrade interrupted on a device -- never gets them,
+  /// and the first query fails with "no such table". Creating only what is
+  /// missing touches nothing that exists, so it is safe on every open.
+  Future<List<String>> createMissingTables() async {
+    final rows = await customSelect(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    ).get();
+    final present = {for (final r in rows) r.read<String>('name')};
+    final created = <String>[];
+    final migrator = createMigrator();
+    // allTables is in declaration order, so a parent (flashcard_decks) is
+    // created before the table that references it (flashcards).
+    for (final table in allTables) {
+      if (present.contains(table.actualTableName)) continue;
+      await migrator.createTable(table);
+      created.add(table.actualTableName);
+    }
+    return created;
+  }
 
   static QueryExecutor _openConnection() {
     return driftDatabase(
