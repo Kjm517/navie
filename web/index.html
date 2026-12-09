@@ -31,17 +31,41 @@
 
   <title>Notably</title>
   <link rel="manifest" href="manifest.json">
+  <meta name="color-scheme" content="light dark">
   <style>
+    /* The app's own canvas colours (AppTokens.canvas). The page shows through
+       before Flutter's first frame and whenever the canvas is re-created or
+       resized; left white, that read as the app blinking. */
     html, body {
       height: 100%;
       margin: 0;
       overscroll-behavior: none;
+      background-color: #EEF0F3;
+    }
+    @media (prefers-color-scheme: dark) {
+      html, body { background-color: #0F1119; }
     }
     /* Keep pens from scrolling the page instead of drawing. */
     flt-glass-pane, flt-scene-host {
       touch-action: none;
     }
   </style>
+  <script>
+    // Honour the theme saved in the app (Settings > Appearance), not only the
+    // system one, so a dark-mode user never sees a light frame at launch.
+    (function () {
+      try {
+        var saved = JSON.parse(localStorage.getItem('flutter.theme_mode') || 'null');
+        var dark = saved === 'dark' ||
+          (saved !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        var colour = dark ? '#0F1119' : '#EEF0F3';
+        document.documentElement.style.backgroundColor = colour;
+        document.addEventListener('DOMContentLoaded', function () {
+          document.body.style.backgroundColor = colour;
+        });
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
   <script>

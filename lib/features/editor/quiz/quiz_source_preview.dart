@@ -10,6 +10,7 @@ import '../../../core/db/database.dart';
 import '../providers.dart';
 import 'quiz_models.dart';
 import 'quiz_source_locator.dart';
+import 'solution_labels.dart';
 
 /// Modal showing the imported page (PDF render, photo, or scan) a quiz item
 /// cited with "See page N", with the answer marked in highlighter.
@@ -116,7 +117,9 @@ class _QuizSourcePreviewState extends ConsumerState<QuizSourcePreview> {
     final pending = _loadImage(_pageIndex);
     QuizSourceMatch match;
     try {
-      match = await ref.read(quizSourceLocatorProvider).locate(
+      match = await ref
+          .read(quizSourceLocatorProvider)
+          .locate(
             documentId: widget.documentId,
             candidatePages: [
               widget.pageIndex,
@@ -151,8 +154,9 @@ class _QuizSourcePreviewState extends ConsumerState<QuizSourcePreview> {
   }
 
   Future<void> _loadImage(int pageIndex) async {
-    final pages =
-        await ref.read(pageRepositoryProvider).getPages(widget.documentId);
+    final pages = await ref
+        .read(pageRepositoryProvider)
+        .getPages(widget.documentId);
     NotePage? page;
     for (final row in pages) {
       if (row.pageIndex == pageIndex) {
@@ -227,7 +231,9 @@ class _QuizSourcePreviewState extends ConsumerState<QuizSourcePreview> {
     }
     if (!_searched) return '';
     if (_citedReferenceList) return 'the cited page was the reference list';
-    return _readable ? 'answer not found on this page' : 'scan — no text to mark';
+    return _readable
+        ? 'answer not found on this page'
+        : 'scan — no text to mark';
   }
 
   @override
@@ -252,7 +258,9 @@ class _QuizSourcePreviewState extends ConsumerState<QuizSourcePreview> {
                 children: [
                   Expanded(
                     child: Text(
-                      caption.isEmpty ? 'Page $number' : 'Page $number · $caption',
+                      caption.isEmpty
+                          ? 'Page $number'
+                          : 'Page $number · $caption',
                       style: AppTokens.mono(
                         size: 14,
                         color: t.text,
@@ -269,15 +277,14 @@ class _QuizSourcePreviewState extends ConsumerState<QuizSourcePreview> {
               ),
               const SizedBox(height: 8),
               SizedBox(
-                height:
-                    (MediaQuery.sizeOf(context).height * 0.55).clamp(240.0, 520.0),
+                height: (MediaQuery.sizeOf(context).height * 0.55).clamp(
+                  240.0,
+                  520.0,
+                ),
                 width: double.infinity,
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(Radii.control),
-                  child: ColoredBox(
-                    color: t.fill,
-                    child: _body(t),
-                  ),
+                  child: ColoredBox(color: t.fill, child: _body(t)),
                 ),
               ),
               if (widget.onOpenInNotebook != null) ...[
@@ -306,9 +313,7 @@ class _QuizSourcePreviewState extends ConsumerState<QuizSourcePreview> {
 
   Widget _body(AppTokens t) {
     if (_loading) {
-      return Center(
-        child: CircularProgressIndicator(color: t.premium),
-      );
+      return Center(child: CircularProgressIndicator(color: t.premium));
     }
     if (_missing || _image == null) {
       return Center(
@@ -393,9 +398,7 @@ class _HighlighterMark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return CustomPaint(
-      painter: _HighlighterPainter(color: color),
-    );
+    return CustomPaint(painter: _HighlighterPainter(color: color));
   }
 }
 
@@ -463,8 +466,7 @@ class QuizExplanationText extends StatelessWidget {
     if (!hasLink) {
       parts = [
         ...parts,
-        if (explanation.trim().isNotEmpty)
-          const ExplanationSegment(text: ' '),
+        if (explanation.trim().isNotEmpty) const ExplanationSegment(text: ' '),
         ExplanationSegment(
           text: 'See page ${fallbackPageIndex + 1}.',
           pageNumber: fallbackPageIndex + 1,
@@ -477,22 +479,31 @@ class QuizExplanationText extends StatelessWidget {
       color: t.textSecondary,
       fontSize: bodySize,
     );
-    final linkStyle = AppTokens.mono(
-      size: bodySize - 1,
-      color: t.premiumText,
-      weight: FontWeight.w700,
-    ).copyWith(
-      decoration: TextDecoration.underline,
-      decorationColor: t.premiumText,
-      height: 1.45,
-    );
+    final linkStyle =
+        AppTokens.mono(
+          size: bodySize - 1,
+          color: t.premiumText,
+          weight: FontWeight.w700,
+        ).copyWith(
+          decoration: TextDecoration.underline,
+          decorationColor: t.premiumText,
+          height: 1.45,
+        );
     return Text.rich(
       TextSpan(
         style: bodyStyle,
         children: [
           for (final part in parts)
             if (part.pageNumber == null)
-              TextSpan(text: part.text)
+              // A worked solution's "Given:", "Step 2:" and "Answer:" labels
+              // are set bold so the steps read as steps, not a paragraph.
+              for (final seg in splitSolutionLabels(part.text))
+                TextSpan(
+                  text: seg.text,
+                  style: seg.isLabel
+                      ? TextStyle(color: t.text, fontWeight: FontWeight.w700)
+                      : null,
+                )
             else
               WidgetSpan(
                 alignment: PlaceholderAlignment.baseline,
@@ -506,6 +517,50 @@ class QuizExplanationText extends StatelessWidget {
               ),
         ],
       ),
+    );
+  }
+}
+
+/// Says where a lifted question's answer came from.
+///
+/// An answer from the document's own key and one the model worked out look
+/// identical otherwise, and only the second can be wrong in a way the
+/// student has no other reason to suspect.
+class QuizAnswerOriginNote extends StatelessWidget {
+  const QuizAnswerOriginNote({
+    super.key,
+    required this.origin,
+    this.tablet = false,
+  });
+
+  final QuizAnswerOrigin origin;
+  final bool tablet;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.tokens;
+    final fromDocument = origin == QuizAnswerOrigin.document;
+    return Row(
+      children: [
+        Icon(
+          fromDocument ? Icons.fact_check_outlined : Icons.auto_awesome_rounded,
+          size: tablet ? 15 : 13,
+          color: fromDocument ? t.textMuted : t.premiumText,
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            fromDocument
+                ? 'ANSWER FROM YOUR DOCUMENT'
+                : 'NOT IN YOUR DOCUMENT · SOLVED BY AI, DOUBLE-CHECK IT',
+            style: AppTokens.mono(
+              size: tablet ? 12 : 10.5,
+              color: fromDocument ? t.textMuted : t.premiumText,
+              weight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

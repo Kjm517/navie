@@ -17,7 +17,9 @@ import '../features/settings/renewal_scheduler.dart';
 import '../features/settings/revenuecat_billing.dart';
 import '../features/settings/entitlements.dart';
 import 'neon_bootstrap.dart';
+import 'design.dart';
 import 'providers.dart';
+import 'web_backdrop.dart';
 import 'router.dart';
 import 'theme.dart';
 
@@ -186,11 +188,15 @@ class _NotablyAppState extends ConsumerState<NotablyApp>
       routerConfig: ref.watch(routerProvider),
       // Black under the native splash so a mid-handoff frame never flashes white.
       builder: (context, child) {
+        // The web has no native splash; the page behind the canvas is what
+        // shows, and it must be the app's colour, not the browser's white.
+        final canvas = context.tokens.canvas;
+        if (kIsWeb) setWebBackdrop(canvas);
         if (!holdSplash) return child ?? const SizedBox.shrink();
         return Stack(
           fit: StackFit.expand,
           children: [
-            const ColoredBox(color: Color(0xFF000000)),
+            ColoredBox(color: kIsWeb ? canvas : const Color(0xFF000000)),
             if (child != null) Opacity(opacity: 0, child: child),
           ],
         );

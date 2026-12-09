@@ -32,6 +32,12 @@ class PageBackgroundService {
   final Map<String, ui.Image> _cache = {};
   static final int _maxCached = kIsWeb ? 6 : 12;
 
+  /// Pixels the full-page cache may hold together. Six pages at the hi-res
+  /// side are ~145 MB of texture on web — enough on its own, with thumbnails
+  /// and Flutter's own layers on top, to lose the WebGL context on an
+  /// ordinary laptop GPU. The count still applies; this is the real bound.
+  static final int _maxCachedPixels = kIsWeb ? 16000000 : 60000000;
+
   /// Longest side of a rendered page, in pixels. Enough to stay crisp at 100%
   /// zoom without wasting texture memory.
   static const double _maxRenderSide = 1600;
@@ -42,6 +48,24 @@ class PageBackgroundService {
   /// Small sidebar thumbnails — far cheaper, but still bounded.
   final Map<String, ui.Image> _thumbs = {};
   static const int _maxThumbs = 120;
+
+  /// Pixels all cached thumbnails may hold together.
+  ///
+  /// A count alone was no bound at all: callers ask for anything from a
+  /// 300 px sidebar tile to a 3600 px quiz figure (66 MB as a texture), keyed
+  /// by width, so a quiz session kept dozens of page-sized textures alive.
+  /// On web that is GPU memory; running out loses the WebGL context, every
+  /// shader then fails to compile ("Shader compilation error, unknown
+  /// error") and the whole app blinks white while CanvasKit rebuilds.
+  static final int _maxThumbPixels = kIsWeb ? 12000000 : 40000000;
+
+  /// Larger than this and a render is handed to the caller uncached: one
+  /// quiz figure must not evict every sidebar tile, and is rarely reused.
+  static final int _maxCachedThumbPixels = _maxThumbPixels ~/ 4;
+
+  /// Widest render [loadThumbnail] produces. Above this the texture costs
+  /// more than any screen can show of one page.
+  static final double _maxThumbWidth = kIsWeb ? 2400 : 4096;
 
   final Map<String, Future<PdfDocument>> _pdfDocs = {};
   final Map<String, Future<ui.Image?>> _inFlight = {};
@@ -269,7 +293,7 @@ class PageBackgroundService {
         final prev = _cache[page.id];
         _cache[page.id] = image;
         _touch(_cache, page.id);
-        _trim(_cache, _maxCached);
+        _trim(_cache, _maxCached, maxPixels: _maxCachedPixels);
         if (prev != null && !identical(prev, image)) prev.dispose();
         return image.clone();
       }
@@ -307,6 +331,7 @@ class PageBackgroundService {
     // page whatever size was asked for, so a small render — the figure scan
     // asks for 240px — was handed straight back to callers that had requested
     // something ten times larger. That is what made a cropped diagram soft.
+    targetWidth = targetWidth.clamp(16.0, _maxThumbWidth);
     final key = _thumbKey(page.id, targetWidth);
     final existing = _thumbs[key];
     if (existing != null) {
@@ -315,7 +340,14 @@ class PageBackgroundService {
     }
     ui.Image? image;
     try {
-      final full = _cache[page.id];
+      // Not on web. There, picture.toImage resizes CanvasKit's one shared
+      // WebGL canvas to the output size and rebuilds its surface whenever the
+      // size changes — once per sidebar tile while scrolling. That churn is
+      // what lost the WebGL context: every shader then failed to compile
+      // ("unknown error") and the app blanked white. Rendering the page
+      // straight at the thumbnail width stays on the CPU (PDFium / the image
+      // codec) and touches no GPU surface.
+      final full = kIsWeb ? null : _cache[page.id];
       if (full != null) {
         image = await _downscale(full, targetWidth);
       } else if (page.bgAssetId != null) {
@@ -335,12 +367,28 @@ class PageBackgroundService {
       debugPrint('[bg] thumb failed for page ${page.id}: $e');
     }
     if (image != null) {
+      if (image.width * image.height > _maxCachedThumbPixels) return image;
       _thumbs[key] = image;
-      _touch(_thumbs, page.id);
-      _trim(_thumbs, _maxThumbs);
+      _trimThumbs();
       return image.clone();
     }
     return null;
+  }
+
+  /// Evicts least-recently used thumbnails until both the count and the
+  /// pixel budget hold.
+  void _trimThumbs() {
+    var pixels = 0;
+    for (final image in _thumbs.values) {
+      pixels += image.width * image.height;
+    }
+    while (_thumbs.length > 1 &&
+        (_thumbs.length > _maxThumbs || pixels > _maxThumbPixels)) {
+      final key = _thumbs.keys.first;
+      final image = _thumbs.remove(key)!;
+      pixels -= image.width * image.height;
+      image.dispose();
+    }
   }
 
   /// Moves [key] to the most-recent end so [_trim] evicts LRU, not insertion
@@ -354,10 +402,20 @@ class PageBackgroundService {
   /// the cache's handle. Widgets hold clones, so their copies stay valid
   /// until they too are disposed — the texture is freed once every holder
   /// lets go.
-  void _trim(Map<String, ui.Image> cache, int max) {
-    while (cache.length > max) {
+  void _trim(Map<String, ui.Image> cache, int max, {int? maxPixels}) {
+    var pixels = 0;
+    if (maxPixels != null) {
+      for (final image in cache.values) {
+        pixels += image.width * image.height;
+      }
+    }
+    // Never the newest entry: it is the page being shown.
+    while (cache.length > 1 &&
+        (cache.length > max || (maxPixels != null && pixels > maxPixels))) {
       final key = cache.keys.first;
-      cache.remove(key)?.dispose();
+      final image = cache.remove(key)!;
+      pixels -= image.width * image.height;
+      image.dispose();
     }
   }
 
@@ -411,7 +469,11 @@ class PageBackgroundService {
         if (bytes == null) {
           throw StateError('Missing PDF asset $assetId');
         }
-        return PdfDocument.openData(bytes);
+        // sourceName is not cosmetic. Left out, pdfrx's web backend names the
+        // document by a SHA-256 of every byte, computed in Dart on the UI
+        // thread: on a 4,895-page textbook that froze the tab for minutes,
+        // buttons included, before PDFium saw the file.
+        return PdfDocument.openData(bytes, sourceName: 'asset:$assetId');
       } catch (e) {
         // Drop the failed future so a later download / re-import can retry —
         // otherwise every page keeps failing forever after the first miss.
@@ -640,7 +702,15 @@ class PageBackgroundService {
   /// Drops cached renders for a page (e.g. after its background changes).
   void evict(String pageId) {
     _cache.remove(pageId)?.dispose();
-    _thumbs.remove(pageId)?.dispose();
+    // Thumbnails are keyed by page *and* width; removing the bare page id
+    // matched nothing and left every size of a stale render alive.
+    final stale = [
+      for (final key in _thumbs.keys)
+        if (key.startsWith('$pageId@')) key,
+    ];
+    for (final key in stale) {
+      _thumbs.remove(key)?.dispose();
+    }
     unawaited(deletePageRenders(pageId));
   }
 
