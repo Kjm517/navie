@@ -81,6 +81,28 @@ void main() {
       expect(cards, hasLength(2));
     });
 
+    test('drops cards that quiz the document instead of the subject', () {
+      // The three fronts reported from a real microbiology deck.
+      final cards = parseFlashcards('''
+        {"cards":[
+          {"front":"What is the title of Chapter 11?","back":"Antimicrobial vaccines"},
+          {"front":"Which chapter covers staphylococcus and related gram-positive cocci?","back":"Chapter 12"},
+          {"front":"What does Chapter 22 cover?","back":"Mycobacteria"},
+          {"front":"What is on page 40?","back":"Coagulase"},
+          {"front":"Which enzyme lets S. aureus clot plasma?","back":"Coagulase"}
+        ]}
+      ''');
+      expect(cards.map((c) => c.front), [
+        'Which enzyme lets S. aureus clot plasma?',
+      ]);
+    });
+
+    test('keeps subject matter that merely sounds structural', () {
+      expect(asksAboutDocument('What does Section 230 protect?'), isFalse);
+      expect(asksAboutDocument('What is the book of Genesis about?'), isFalse);
+      expect(asksAboutDocument('Which part of the cell makes ATP?'), isFalse);
+    });
+
     test('accepts a page number sent as a string', () {
       final cards = parseFlashcards(
         '{"cards":[{"front":"A","back":"B","page":"12"}]}',
@@ -145,6 +167,59 @@ void main() {
       expect(pages.every((p) => p.text.length == 60), isTrue);
     });
 
+    test('spreads an over-budget chapter instead of reading its start', () {
+      final pages = compactPages(
+        [for (var i = 1; i <= 10; i++) (page: i, text: 'x' * 100)],
+        maxChars: 500,
+      );
+      expect(pages.map((p) => p.page), [1, 3, 5, 7, 9]);
+    });
+
+    test('skips one oversized page without dropping the rest', () {
+      final pages = compactPages(
+        [
+          (page: 1, text: 'a' * 50),
+          (page: 2, text: 'b' * 500),
+          (page: 3, text: 'c' * 50),
+          (page: 4, text: 'd' * 50),
+        ],
+        maxChars: 400,
+      );
+      expect(pages.map((p) => p.page), containsAll([1, 3]));
+      expect(pages.map((p) => p.page), isNot(contains(2)));
+    });
+
+    test('skips a table of contents, which the model turns into trivia', () {
+      const contents = 'Contents\n'
+          '10 Streptococci ........ 180\n'
+          '11 Antimicrobial vaccines ........ 196\n'
+          '12 Staphylococcus ........ 214\n';
+      final pages = compactPages([
+        (page: 3, text: contents),
+        (page: 40, text: 'Coagulase lets S. aureus clot plasma.'),
+      ]);
+      expect(pages.map((p) => p.page), [40]);
+    });
+
+    test('skips a contents page that has no heading', () {
+      final listing = List.generate(
+        8,
+        (i) => 'Chapter ${i + 1} Some topic   ${i * 20 + 5}',
+      ).join('\n');
+      expect(looksLikeContentsPage(listing), isTrue);
+    });
+
+    test('keeps prose that happens to mention numbers', () {
+      expect(
+        looksLikeContentsPage(
+          'Incubation lasts 2 to 10 days.\n'
+          'Mortality was near 30 percent in 1918.\n'
+          'Most cases resolve without treatment.',
+        ),
+        isFalse,
+      );
+    });
+
     test('an all-empty document compacts to nothing', () {
       expect(compactPages([(page: 1, text: '')]), isEmpty);
     });
@@ -156,7 +231,7 @@ void main() {
         [(page: 7, text: 'Cells have membranes.')],
         count: 30,
       );
-      expect(prompt, contains('exactly 30 cards'));
+      expect(prompt, contains('Write 30 cards'));
       expect(prompt, contains('--- page 7 ---'));
       expect(prompt, contains('Cells have membranes.'));
     });
@@ -174,6 +249,11 @@ void main() {
         additionalInstructions: 'Focus on the Krebs cycle.',
       );
       expect(prompt, contains('Focus on the Krebs cycle.'));
+    });
+
+    test('forbids cards about the document itself', () {
+      final prompt = buildFlashcardPrompt(const [], count: 10);
+      expect(prompt, contains('Test the subject, never the document'));
     });
 
     test('omits the instructions block when there is nothing to add', () {

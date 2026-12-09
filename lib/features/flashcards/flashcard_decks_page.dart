@@ -44,7 +44,7 @@ class FlashcardDecksPage extends ConsumerWidget {
             separatorBuilder: (_, _) => const SizedBox(height: 10),
             itemBuilder: (context, i) {
               if (i == 0) return const _AllowanceBanner();
-              return _DeckTile(summary: list[i - 1]);
+              return DeckTile(summary: list[i - 1]);
             },
           );
         },
@@ -105,8 +105,10 @@ class _AllowanceBanner extends ConsumerWidget {
   }
 }
 
-class _DeckTile extends ConsumerWidget {
-  const _DeckTile({required this.summary});
+/// One deck: tap to study, ⋮ to delete. Shared by the deck list and the
+/// per-document history in `FlashcardFlow`.
+class DeckTile extends ConsumerWidget {
+  const DeckTile({super.key, required this.summary});
 
   final DeckSummary summary;
 
@@ -289,9 +291,9 @@ class _EmptyState extends StatelessWidget {
       icon: Icons.style_outlined,
       title: 'No decks yet',
       body:
-          'Open a notebook or PDF and choose "Make flashcards" from the ⋯ '
-          'menu to generate a deck from it, or create an empty one and write '
-          'the cards yourself.',
+          'Open a notebook or PDF and tap the flashcards icon beside Quiz in '
+          'the toolbar to generate a deck from it, or create an empty one and '
+          'write the cards yourself.',
     );
   }
 }

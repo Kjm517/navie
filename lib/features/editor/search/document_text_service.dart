@@ -179,7 +179,11 @@ class DocumentTextService {
       // pdfrx (PDFium) works on web and is cheaper than Syncfusion for search.
       try {
         final copy = Uint8List.fromList(bytes);
-        final pdf = await PdfDocument.openData(copy);
+        // Named so pdfrx does not hash the whole file on the UI thread.
+        final pdf = await PdfDocument.openData(
+          copy,
+          sourceName: 'search:$assetId',
+        );
         try {
           await _extractPages(
             pages,
@@ -322,6 +326,30 @@ class DocumentTextService {
     }
     if (doc.outline != null) return;
 
+    // Web has no native parser, and Syncfusion below parses the whole file in
+    // Dart on the UI thread -- minutes for a textbook, with the tab frozen.
+    // PDFium reads bookmarks in its own worker, so ask it first.
+    if (kIsWeb) {
+      final bookmarks = await _outlineFromPdfium(assetId);
+      if (bookmarks != null && bookmarks.isNotEmpty) {
+        await _storeOutline(documentId, bookmarks);
+        return;
+      }
+      // No bookmarks. Deriving headings means Syncfusion reading every page
+      // on the UI thread; past this many pages that is a freeze, not a
+      // feature, so the Outline tab stays empty instead.
+      final pageCount = await (_db.selectOnly(_db.notePages)
+            ..addColumns([_db.notePages.id.count()])
+            ..where(_db.notePages.documentId.equals(documentId) &
+                _db.notePages.deletedAt.isNull()))
+          .map((r) => r.read(_db.notePages.id.count()) ?? 0)
+          .getSingle();
+      if (pageCount > maxWebHeadingScanPages) {
+        await _storeOutline(documentId, const []);
+        return;
+      }
+    }
+
     final size = await _assets.sizeOf(assetId);
     if (size != null && size > maxOpenableAssetBytes) {
       debugPrint(
@@ -347,6 +375,46 @@ class DocumentTextService {
       await _storeOutline(documentId, const []);
     } finally {
       document.dispose();
+    }
+  }
+
+  /// Largest document whose headings web derives with Syncfusion when it has
+  /// no bookmarks. Above it, the scan would hold the UI thread too long.
+  static const int maxWebHeadingScanPages = 400;
+
+  /// Bookmarks via PDFium, which on web runs in a worker. Null when the file
+  /// is not available or cannot be opened.
+  Future<List<OutlineEntry>?> _outlineFromPdfium(String assetId) async {
+    final size = await _assets.sizeOf(assetId);
+    if (size != null && size > maxOpenableAssetBytes) return null;
+    final bytes = await _assets.getBytes(assetId);
+    if (bytes == null) return null;
+    PdfDocument? pdf;
+    try {
+      pdf = await PdfDocument.openData(bytes, sourceName: 'outline:$assetId');
+      final entries = <OutlineEntry>[];
+      void walk(List<PdfOutlineNode> nodes, int depth) {
+        for (final node in nodes) {
+          final title = node.title.trim();
+          final pageNumber = node.dest?.pageNumber;
+          if (title.isNotEmpty && pageNumber != null && pageNumber > 0) {
+            entries.add(OutlineEntry(
+              title: title,
+              pageIndex: pageNumber - 1,
+              depth: depth,
+            ));
+          }
+          walk(node.children, depth + 1);
+        }
+      }
+
+      walk(await pdf.loadOutline(), 0);
+      return entries;
+    } catch (e) {
+      debugPrint('PDFium outline failed for $assetId: $e');
+      return null;
+    } finally {
+      await pdf?.dispose();
     }
   }
 

@@ -47,6 +47,7 @@ class FigureFinderOptions {
     this.textPadding = 0.004,
     this.maxRegions = 4,
     this.minDetail = 0.06,
+    this.maxTextCoverage = 0.15,
   });
 
   /// Smaller than this share of the page and it is a bullet or a logo.
@@ -73,6 +74,16 @@ class FigureFinderOptions {
   /// A diagram is full of boundaries. Counting neighbour-to-neighbour changes
   /// separates the two without knowing what either depicts.
   final double minDetail;
+
+  /// Most of a region the text layer may cover and still be a picture.
+  ///
+  /// A labelled diagram carries a few short words over a lot of drawing; a
+  /// chapter opener, a summary panel or a slide is mostly type on a tinted
+  /// block. Both pass the ink and detail tests — the type itself is detail —
+  /// so the share of the box that is text is what tells them apart. Without
+  /// this, a textbook's "Summaries" box was quizzed as a figure whose labels
+  /// were its bullet points.
+  final double maxTextCoverage;
 }
 
 /// Finds pictures in an RGBA buffer, largest first.
@@ -104,6 +115,13 @@ List<FigureRegion> findFigureRegions({
     if (ratio < options.minInkRatio) continue;
     final detail = _detailRatio(rgba, width, height, c, options.inkThreshold);
     if (detail < options.minDetail) continue;
+    final box = QuizHighlight(
+      x: c.left / width,
+      y: c.top / height,
+      w: (c.right - c.left + 1) / width,
+      h: (c.bottom - c.top + 1) / height,
+    );
+    if (textCoverage(box, textBoxes) > options.maxTextCoverage) continue;
     out.add(
       FigureRegion(
         box: QuizHighlight(
@@ -119,6 +137,22 @@ List<FigureRegion> findFigureRegions({
   }
   out.sort((a, b) => (b.box.w * b.box.h).compareTo(a.box.w * a.box.h));
   return out.take(options.maxRegions).toList();
+}
+
+/// Share of [region] that [textBoxes] cover, 0–1.
+///
+/// Summed rather than unioned: text lines do not overlap, and an overestimate
+/// on the odd overlapping pair errs towards "not a picture", the safe side.
+double textCoverage(QuizHighlight region, List<QuizHighlight> textBoxes) {
+  final area = region.w * region.h;
+  if (area <= 0) return 0;
+  var covered = 0.0;
+  for (final t in textBoxes) {
+    final w = math.min(t.x + t.w, region.x + region.w) - math.max(t.x, region.x);
+    final h = math.min(t.y + t.h, region.y + region.h) - math.max(t.y, region.y);
+    if (w > 0 && h > 0) covered += w * h;
+  }
+  return math.min(1, covered / area);
 }
 
 /// Share of pixels inside [c] that differ from the neighbour to their right or
@@ -166,14 +200,21 @@ double _detailRatio(
 ///
 /// Sampling the whole page would be swayed by a full-bleed illustration; the
 /// outer ring is margin on almost every page that has one.
+///
+/// The most common border colour, not the average: a chapter opener's dark
+/// title band or a coloured spine strip runs along the edge too, and
+/// averaging it with the white margin gave a grey "paper" against which the
+/// entire page counted as ink — one page-sized "figure".
 _Rgb _backgroundColour(Uint8List rgba, int width, int height) {
-  var r = 0, g = 0, b = 0, n = 0;
+  final buckets = <int, List<int>>{};
   void sample(int x, int y) {
     final i = (y * width + x) * 4;
-    r += rgba[i];
-    g += rgba[i + 1];
-    b += rgba[i + 2];
-    n++;
+    final key = (rgba[i] >> 4) << 8 | (rgba[i + 1] >> 4) << 4 | rgba[i + 2] >> 4;
+    final b = buckets.putIfAbsent(key, () => [0, 0, 0, 0]);
+    b[0] += rgba[i];
+    b[1] += rgba[i + 1];
+    b[2] += rgba[i + 2];
+    b[3]++;
   }
 
   for (var x = 0; x < width; x++) {
@@ -184,8 +225,9 @@ _Rgb _backgroundColour(Uint8List rgba, int width, int height) {
     sample(0, y);
     sample(width - 1, y);
   }
-  if (n == 0) return const _Rgb(255, 255, 255);
-  return _Rgb(r ~/ n, g ~/ n, b ~/ n);
+  if (buckets.isEmpty) return const _Rgb(255, 255, 255);
+  final top = buckets.values.reduce((a, b) => a[3] >= b[3] ? a : b);
+  return _Rgb(top[0] ~/ top[3], top[1] ~/ top[3], top[2] ~/ top[3]);
 }
 
 Uint8List _inkMask(

@@ -40,6 +40,15 @@ export interface AiEnv {
   AI_CACHE_ENABLED?: string;
   AI_CACHE_SCOPE?: string;
   ENABLE_IMAGE_GENERATION?: string;
+  /** Text-to-image with a reference picture (FLUX.2 klein). */
+  AI_IMAGE_MODEL?: string;
+  /** Text-to-image when there is no reference to give (FLUX.1 schnell). */
+  AI_IMAGE_MODEL_TEXT_ONLY?: string;
+  /** Finds parts in a generated picture (Moondream). */
+  AI_LOCATOR_MODEL?: string;
+  /** Generated diagrams per day, app-wide — protects the free allowance. */
+  MAX_IMAGE_GENERATIONS_PER_DAY?: string;
+  MAX_IMAGE_GENERATIONS_PER_USER?: string;
   MONTHLY_AI_BUDGET?: string;
   WARNING_BUDGET?: string;
   MAX_AI_REQUESTS_PER_USER?: string;
@@ -78,6 +87,16 @@ export function aiSettings(env: AiEnv) {
     cacheEnabled: flag(env.AI_CACHE_ENABLED, true),
     cachePerUser: (env.AI_CACHE_SCOPE || 'global') === 'user',
     imageGeneration: flag(env.ENABLE_IMAGE_GENERATION, false),
+    // Free tier only. Each picture with its checks is roughly 260 neurons of
+    // the 10,000 the account gets a day, shared with every text quiz.
+    imageModel:
+      env.AI_IMAGE_MODEL || 'free/@cf/black-forest-labs/flux-2-klein-4b',
+    imageModelTextOnly:
+      env.AI_IMAGE_MODEL_TEXT_ONLY || 'free/@cf/black-forest-labs/flux-1-schnell',
+    imageLimits: {
+      perDay: num(env.MAX_IMAGE_GENERATIONS_PER_DAY, 20),
+      perUserPerDay: num(env.MAX_IMAGE_GENERATIONS_PER_USER, 6),
+    },
     limits: {
       monthlyBudgetUsd: num(env.MONTHLY_AI_BUDGET, 10),
       warnBudgetUsd: num(env.WARNING_BUDGET, 5),

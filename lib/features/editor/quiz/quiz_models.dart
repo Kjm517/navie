@@ -5,13 +5,28 @@ library;
 import 'dart:math' as math;
 
 import '../../../core/models/outline_entry.dart';
+import 'identification_models.dart';
+
+export 'identification_models.dart';
 
 /// [identification] shows the figure itself — a marked spot on the page — and
 /// asks the student to name it ("label the parts of a cell"). It is written
 /// like [shortAnswer], but it cannot be generated from page text alone: the
 /// model has to see the diagram to place the marker, so it is only ever
 /// emitted when page images are sent, and it always carries a highlight.
-enum QuizKind { multipleChoice, trueFalse, shortAnswer, identification }
+///
+/// [problemSolving] is a calculation: given values, one formula or a short
+/// chain of them, and four numeric options. It is answered like multiple
+/// choice, but written and filtered differently — its explanation is a worked
+/// solution, not two sentences of facts, and its answer is a value that no
+/// page states, so the highlighter goes looking for the question instead.
+enum QuizKind {
+  multipleChoice,
+  trueFalse,
+  shortAnswer,
+  identification,
+  problemSolving,
+}
 
 extension QuizKindX on QuizKind {
   /// Answered by typing rather than picking an option.
@@ -22,14 +37,31 @@ extension QuizKindX on QuizKind {
   bool get needsFigure => this == QuizKind.identification;
 
   String get label => switch (this) {
-        QuizKind.multipleChoice => 'Multiple choice',
-        QuizKind.trueFalse => 'True / false',
-        QuizKind.shortAnswer => 'Short answer',
-        QuizKind.identification => 'Identification',
-      };
+    QuizKind.multipleChoice => 'Multiple choice',
+    QuizKind.trueFalse => 'True / false',
+    QuizKind.shortAnswer => 'Short answer',
+    QuizKind.identification => 'Identification',
+    QuizKind.problemSolving => 'Problem solving',
+  };
 }
 
 enum QuizDifficulty { easy, medium, hard }
+
+/// Where a quiz's questions come from.
+///
+/// [generate] has the model write new exam questions from the material.
+/// [document] lifts the questions the file already contains — a worksheet, a
+/// past paper, end-of-chapter review questions — and keeps their wording.
+enum QuizOrigin { generate, document }
+
+/// Who supplied the key for a question lifted from the document.
+///
+/// Null on questions the model wrote itself. [document] means the file had an
+/// answer key or a marked answer and it was used as-is; [ai] means the file
+/// only had the question, so the model worked the answer out. The two are
+/// shown differently because an AI answer can be wrong and the student should
+/// know which ones to double-check.
+enum QuizAnswerOrigin { document, ai }
 
 enum QuizTimerMode { off, seconds30, seconds60, seconds90, full }
 
@@ -59,6 +91,8 @@ class QuizConfig {
     required this.difficulty,
     required this.timer,
     this.source = const QuizSource(),
+    this.origin = QuizOrigin.generate,
+    this.identificationMode = IdentificationMode.written,
   });
 
   final int count;
@@ -66,6 +100,20 @@ class QuizConfig {
   final QuizDifficulty difficulty;
   final QuizTimerMode timer;
   final QuizSource source;
+
+  /// New questions, or the ones already in the document. With
+  /// [QuizOrigin.document] [count] is a ceiling — a worksheet has as many
+  /// questions as it has — and [kinds] and [difficulty] do not apply: each
+  /// question keeps the format and level it was written with.
+  final QuizOrigin origin;
+
+  /// How identification items are answered. Ignored unless
+  /// [QuizKind.identification] is selected.
+  final IdentificationMode identificationMode;
+
+  /// Whether the setup screen has enough to start. Kinds only matter when the
+  /// model is writing the questions.
+  bool get canStart => origin == QuizOrigin.document || kinds.isNotEmpty;
 
   static const defaults = QuizConfig(
     count: 25,
@@ -83,21 +131,24 @@ class QuizConfig {
     QuizDifficulty? difficulty,
     QuizTimerMode? timer,
     QuizSource? source,
-  }) =>
-      QuizConfig(
-        count: count ?? this.count,
-        kinds: kinds ?? this.kinds,
-        difficulty: difficulty ?? this.difficulty,
-        timer: timer ?? this.timer,
-        source: source ?? this.source,
-      );
+    QuizOrigin? origin,
+    IdentificationMode? identificationMode,
+  }) => QuizConfig(
+    count: count ?? this.count,
+    kinds: kinds ?? this.kinds,
+    difficulty: difficulty ?? this.difficulty,
+    timer: timer ?? this.timer,
+    source: source ?? this.source,
+    origin: origin ?? this.origin,
+    identificationMode: identificationMode ?? this.identificationMode,
+  );
 
   Duration? get perQuestionLimit => switch (timer) {
-        QuizTimerMode.off || QuizTimerMode.full => null,
-        QuizTimerMode.seconds30 => const Duration(seconds: 30),
-        QuizTimerMode.seconds60 => const Duration(seconds: 60),
-        QuizTimerMode.seconds90 => const Duration(seconds: 90),
-      };
+    QuizTimerMode.off || QuizTimerMode.full => null,
+    QuizTimerMode.seconds30 => const Duration(seconds: 30),
+    QuizTimerMode.seconds60 => const Duration(seconds: 60),
+    QuizTimerMode.seconds90 => const Duration(seconds: 90),
+  };
 
   /// Whole-quiz countdown used by [QuizTimerMode.full].
   Duration? fullLimitFor(int questionCount) {
@@ -106,12 +157,14 @@ class QuizConfig {
   }
 
   Map<String, dynamic> toJson() => {
-        'count': count,
-        'kinds': [for (final kind in kinds) kind.name],
-        'difficulty': difficulty.name,
-        'timer': timer.name,
-        'source': source.toJson(),
-      };
+    'count': count,
+    'kinds': [for (final kind in kinds) kind.name],
+    'difficulty': difficulty.name,
+    'timer': timer.name,
+    'source': source.toJson(),
+    'origin': origin.name,
+    'identificationMode': identificationMode.name,
+  };
 
   factory QuizConfig.fromJson(Map<String, dynamic> json) {
     final kindsRaw = json['kinds'];
@@ -142,6 +195,14 @@ class QuizConfig {
               Map<String, dynamic>.from(json['source'] as Map),
             )
           : const QuizSource(),
+      origin: QuizOrigin.values.firstWhere(
+        (o) => o.name == json['origin'],
+        orElse: () => QuizOrigin.generate,
+      ),
+      identificationMode: IdentificationMode.values.firstWhere(
+        (m) => m.name == json['identificationMode'],
+        orElse: () => IdentificationMode.written,
+      ),
     );
   }
 }
@@ -188,10 +249,7 @@ class QuizSource {
     }
   }
 
-  String label({
-    required List<OutlineNode> outline,
-    required int pageCount,
-  }) {
+  String label({required List<OutlineNode> outline, required int pageCount}) {
     switch (mode) {
       case QuizSourceMode.all:
         return 'All pages · $pageCount in this document';
@@ -214,11 +272,11 @@ class QuizSource {
   }
 
   Map<String, dynamic> toJson() => {
-        'mode': mode.name,
-        'sectionIds': sectionIds.toList(),
-        'startPage': startPage,
-        'endPage': endPage,
-      };
+    'mode': mode.name,
+    'sectionIds': sectionIds.toList(),
+    'startPage': startPage,
+    'endPage': endPage,
+  };
 
   factory QuizSource.fromJson(Map<String, dynamic> json) {
     final idsRaw = json['sectionIds'];
@@ -259,6 +317,8 @@ class QuizQuestion {
     this.highlight,
     this.location,
     this.figure,
+    this.answerOrigin,
+    this.ident,
   });
 
   final QuizKind kind;
@@ -290,19 +350,39 @@ class QuizQuestion {
   /// the attempt into history.
   final QuizAnswerLocation? location;
 
+  /// Set only on questions lifted from the document: whether the key came
+  /// from the file or was worked out by the model.
+  final QuizAnswerOrigin? answerOrigin;
+
+  /// Lifted from the document rather than written by the model.
+  bool get fromDocument => answerOrigin != null;
+
+  /// The identification model: picture, parts, answer mode and review state.
+  ///
+  /// Null on items saved before it existed; those keep using [figure] and
+  /// [highlight], so old history still opens and retakes.
+  final IdentificationItem? ident;
+
+  /// Kept out of a quiz: a generated diagram that was rejected or never
+  /// passed validation.
+  bool get isFlagged =>
+      ident != null && ident!.status != IdentificationStatus.verified;
+
   Map<String, dynamic> toJson() => {
-        'kind': kind.name,
-        'prompt': prompt,
-        'choices': choices,
-        'correctIndex': correctIndex,
-        'acceptedAnswer': acceptedAnswer,
-        'explanation': explanation,
-        'pageIndex': pageIndex,
-        if (sourceQuote.isNotEmpty) 'sourceQuote': sourceQuote,
-        'highlight': highlight?.toJson(),
-        if (figure != null) 'figure': figure!.toJson(),
-        if (location != null) 'location': location!.toJson(),
-      };
+    'kind': kind.name,
+    'prompt': prompt,
+    'choices': choices,
+    'correctIndex': correctIndex,
+    'acceptedAnswer': acceptedAnswer,
+    'explanation': explanation,
+    'pageIndex': pageIndex,
+    if (sourceQuote.isNotEmpty) 'sourceQuote': sourceQuote,
+    'highlight': highlight?.toJson(),
+    if (figure != null) 'figure': figure!.toJson(),
+    if (location != null) 'location': location!.toJson(),
+    if (answerOrigin != null) 'answerOrigin': answerOrigin!.name,
+    if (ident != null) 'ident': ident!.toJson(),
+  };
 
   factory QuizQuestion.fromJson(Map<String, dynamic> json) {
     final kindName = json['kind'] as String? ?? 'multipleChoice';
@@ -312,7 +392,8 @@ class QuizQuestion {
         orElse: () => QuizKind.multipleChoice,
       ),
       prompt: json['prompt'] as String? ?? '',
-      choices: (json['choices'] as List?)?.map((e) => e.toString()).toList() ??
+      choices:
+          (json['choices'] as List?)?.map((e) => e.toString()).toList() ??
           const [],
       correctIndex: (json['correctIndex'] as num?)?.toInt() ?? 0,
       acceptedAnswer: json['acceptedAnswer'] as String? ?? '',
@@ -322,26 +403,50 @@ class QuizQuestion {
       highlight: QuizHighlight.tryParse(json['highlight']),
       figure: QuizFigure.tryParse(json['figure']),
       location: QuizAnswerLocation.tryParse(json['location']),
+      answerOrigin: switch (json['answerOrigin']) {
+        'document' => QuizAnswerOrigin.document,
+        'ai' => QuizAnswerOrigin.ai,
+        _ => null,
+      },
+      ident: IdentificationItem.tryParse(json['ident']),
     );
   }
 
   /// What the source preview should hunt for on the cited page.
   QuizSourceTarget get sourceTarget => QuizSourceTarget(
-        // A true/false item's accepted answer is "True" or "False", which no
-        // page states in any useful sense. What the student is being shown is
-        // the claim, so that is what the highlighter should go and find —
-        // whether the book confirms it or contradicts it.
-        answer: kind == QuizKind.trueFalse ? prompt : acceptedAnswer,
-        prompt: prompt,
-        quote: sourceQuote,
-        hint: highlight,
-        sourcePageIndex: pageIndex,
-        location: location,
-      );
+    // A true/false item's accepted answer is "True" or "False", which no
+    // page states in any useful sense. What the student is being shown is
+    // the claim, so that is what the highlighter should go and find —
+    // whether the book confirms it or contradicts it.
+    //
+    // The same goes for a calculation, whose answer is a number the page
+    // never prints, and for a question lifted from the document, which is
+    // itself the thing on the page.
+    answer:
+        kind == QuizKind.trueFalse ||
+            kind == QuizKind.problemSolving ||
+            fromDocument
+        ? prompt
+        : acceptedAnswer,
+    prompt: prompt,
+    quote: sourceQuote,
+    hint: highlight,
+    sourcePageIndex: pageIndex,
+    location: location,
+  );
 
   /// Puts the key in a random slot so Gemini's habit of always using A is undone.
+  ///
+  /// Never applied to a question lifted from the document: its options are in
+  /// the order the author wrote them, and "All of the above" or "Both A and C"
+  /// stop making sense the moment they move.
   QuizQuestion withShuffledChoices(math.Random random) {
-    if (choices.length < 2) return this;
+    final item = ident;
+    if (item != null && item.mode == IdentificationMode.markers) {
+      // Renumbered per attempt; answers are keyed by part, not by number.
+      return copyWith(ident: item.withShuffledMarkers(random));
+    }
+    if (choices.length < 2 || fromDocument) return this;
     final key = (correctIndex >= 0 && correctIndex < choices.length)
         ? choices[correctIndex]
         : acceptedAnswer;
@@ -358,6 +463,9 @@ class QuizQuestion {
       sourceQuote: sourceQuote,
       highlight: highlight,
       location: location,
+      answerOrigin: answerOrigin,
+      figure: figure,
+      ident: ident,
     );
   }
 
@@ -370,19 +478,26 @@ class QuizQuestion {
     QuizHighlight? highlight,
     bool clearHighlight = false,
     QuizAnswerLocation? location,
-  }) =>
-      QuizQuestion(
-        kind: kind,
-        prompt: prompt,
-        choices: choices ?? this.choices,
-        correctIndex: correctIndex ?? this.correctIndex,
-        acceptedAnswer: acceptedAnswer ?? this.acceptedAnswer,
-        explanation: explanation ?? this.explanation,
-        pageIndex: pageIndex ?? this.pageIndex,
-        sourceQuote: sourceQuote,
-        highlight: clearHighlight ? null : (highlight ?? this.highlight),
-        location: location ?? this.location,
-      );
+    String? prompt,
+    IdentificationItem? ident,
+  }) => QuizQuestion(
+    kind: kind,
+    prompt: prompt ?? this.prompt,
+    choices: choices ?? this.choices,
+    correctIndex: correctIndex ?? this.correctIndex,
+    acceptedAnswer: acceptedAnswer ?? this.acceptedAnswer,
+    explanation: explanation ?? this.explanation,
+    pageIndex: pageIndex ?? this.pageIndex,
+    sourceQuote: sourceQuote,
+    highlight: clearHighlight ? null : (highlight ?? this.highlight),
+    location: location ?? this.location,
+    answerOrigin: answerOrigin,
+    // Both carried through. Dropping [figure] here is how a harvested item
+    // lost its blanked labels the moment its answer was located, and fell
+    // back to a ring drawn round the printed answer.
+    figure: figure,
+    ident: ident ?? this.ident,
+  );
 }
 
 /// Shuffles item order and each question's choices for a retake.
@@ -445,10 +560,10 @@ class QuizAnswerLocation {
   final bool exact;
 
   Map<String, dynamic> toJson() => {
-        'pageIndex': pageIndex,
-        'marks': [for (final mark in marks) mark.toJson()],
-        if (exact) 'exact': true,
-      };
+    'pageIndex': pageIndex,
+    'marks': [for (final mark in marks) mark.toJson()],
+    if (exact) 'exact': true,
+  };
 
   static QuizAnswerLocation? tryParse(Object? raw) {
     if (raw is! Map) return null;
@@ -500,14 +615,15 @@ class QuizFigure {
   final int targetIndex;
 
   /// The box being asked about, or null if the index is out of range.
-  QuizHighlight? get target =>
-      targetIndex >= 0 && targetIndex < erase.length ? erase[targetIndex] : null;
+  QuizHighlight? get target => targetIndex >= 0 && targetIndex < erase.length
+      ? erase[targetIndex]
+      : null;
 
   Map<String, dynamic> toJson() => {
-        'region': region.toJson(),
-        'erase': [for (final box in erase) box.toJson()],
-        'targetIndex': targetIndex,
-      };
+    'region': region.toJson(),
+    'erase': [for (final box in erase) box.toJson()],
+    'targetIndex': targetIndex,
+  };
 
   /// Reads a region without the area cap [QuizHighlight.tryParse] applies.
   ///
@@ -578,12 +694,12 @@ class QuizHighlight {
   final bool precise;
 
   Map<String, dynamic> toJson() => {
-        'x': x,
-        'y': y,
-        'w': w,
-        'h': h,
-        if (precise) 'precise': true,
-      };
+    'x': x,
+    'y': y,
+    'w': w,
+    'h': h,
+    if (precise) 'precise': true,
+  };
 
   /// One highlighter stroke on a single column of body type.
   ///
@@ -634,7 +750,12 @@ class QuizHighlight {
           if (item is num) item.toDouble(),
       ];
       if (nums.length == 4) {
-        return tryParse({'x': nums[0], 'y': nums[1], 'w': nums[2], 'h': nums[3]});
+        return tryParse({
+          'x': nums[0],
+          'y': nums[1],
+          'w': nums[2],
+          'h': nums[3],
+        });
       }
       return null;
     }
@@ -674,23 +795,85 @@ class QuizAnswer {
     required this.choiceIndex,
     required this.written,
     required this.correct,
+    this.score,
+    this.parts = const [],
   });
 
   final int? choiceIndex;
   final String? written;
+
+  /// Fully right. For a multi-part identification item, every part.
   final bool correct;
 
-  Map<String, dynamic> toJson() => {
-        'choiceIndex': choiceIndex,
-        'written': written,
-        'correct': correct,
-      };
+  /// 0–1 partial credit; null on single-part items and on old history, where
+  /// [correct] is the whole story.
+  final double? score;
 
-  factory QuizAnswer.fromJson(Map<String, dynamic> json) => QuizAnswer(
-        choiceIndex: (json['choiceIndex'] as num?)?.toInt(),
-        written: json['written'] as String?,
-        correct: json['correct'] as bool? ?? false,
-      );
+  /// One entry per asked part of an identification item.
+  final List<QuizPartAnswer> parts;
+
+  /// What this answer is worth towards the total.
+  double get points => score ?? (correct ? 1 : 0);
+
+  Map<String, dynamic> toJson() => {
+    'choiceIndex': choiceIndex,
+    'written': written,
+    'correct': correct,
+    if (score != null) 'score': score,
+    if (parts.isNotEmpty) 'parts': [for (final p in parts) p.toJson()],
+  };
+
+  factory QuizAnswer.fromJson(Map<String, dynamic> json) {
+    final partsRaw = json['parts'];
+    return QuizAnswer(
+      choiceIndex: (json['choiceIndex'] as num?)?.toInt(),
+      written: json['written'] as String?,
+      correct: json['correct'] as bool? ?? false,
+      score: (json['score'] as num?)?.toDouble(),
+      parts: [
+        if (partsRaw is List)
+          for (final p in partsRaw)
+            if (p is Map) QuizPartAnswer.fromJson(Map<String, dynamic>.from(p)),
+      ],
+    );
+  }
+}
+
+/// The answer to one part of an identification item.
+class QuizPartAnswer {
+  const QuizPartAnswer({
+    required this.targetId,
+    required this.correct,
+    this.written,
+    this.x,
+    this.y,
+  });
+
+  final String targetId;
+  final bool correct;
+
+  /// Typed answer (markers, written).
+  final String? written;
+
+  /// Where the student tapped (hotspot), in 0–1 image space.
+  final double? x;
+  final double? y;
+
+  Map<String, dynamic> toJson() => {
+    'targetId': targetId,
+    'correct': correct,
+    if (written != null) 'written': written,
+    if (x != null) 'x': x,
+    if (y != null) 'y': y,
+  };
+
+  factory QuizPartAnswer.fromJson(Map<String, dynamic> json) => QuizPartAnswer(
+    targetId: json['targetId'] as String? ?? '',
+    correct: json['correct'] == true,
+    written: json['written'] as String?,
+    x: (json['x'] as num?)?.toDouble(),
+    y: (json['y'] as num?)?.toDouble(),
+  );
 }
 
 /// A run of explanation text, optionally a 1-based page citation to tap.

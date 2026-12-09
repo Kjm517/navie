@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../app/design.dart';
 import '../../../app/page_routes.dart';
 import '../../../app/providers.dart';
+import '../../../core/ai/ai_gateway_client.dart';
 import '../../../core/ai/gemini_service.dart';
 import '../../../core/db/database.dart';
 import '../../../core/models/outline_entry.dart';
@@ -18,7 +19,13 @@ import '../../settings/premium_plan_sheet.dart';
 import '../../settings/quiz_upgrade_sheet.dart';
 import '../pages/page_background_service.dart';
 import '../providers.dart';
+import 'identification_answer.dart';
+import 'identification_art.dart';
+import 'identification_art_service.dart';
+import 'identification_grading.dart';
+import 'identification_review_sheet.dart';
 import 'quiz_align.dart';
+import 'quiz_distribution.dart';
 import 'quiz_generator.dart';
 import 'quiz_history.dart';
 import 'quiz_history_page.dart';
@@ -27,6 +34,15 @@ import 'quiz_models.dart';
 import 'quiz_queue.dart';
 import 'quiz_source_locator.dart';
 import 'quiz_source_preview.dart';
+import 'source_picker_sheet.dart';
+
+/// "7" for a whole score, "7.5" when partial credit left a fraction.
+String _scoreText(double points) {
+  final rounded = (points * 10).round() / 10;
+  return rounded == rounded.roundToDouble()
+      ? rounded.round().toString()
+      : rounded.toStringAsFixed(1);
+}
 
 bool _quizIsTablet(BuildContext context) =>
     MediaQuery.sizeOf(context).shortestSide >= AppBreakpoints.tabletShortest;
@@ -82,11 +98,11 @@ class QuizFlow extends ConsumerStatefulWidget {
   ) async {
     final subtitle = ent.isTrialActive
         ? 'You\'ve used all ${ent.quizLimit} trial quizzes. Upgrade for '
-            'unlimited AI quizzes from this document.'
+              'unlimited AI quizzes from this document.'
         : ent.trialExpired
-            ? 'Your free trial has ended. Upgrade to Premium for unlimited '
-                'AI quizzes from your PDFs.'
-            : null;
+        ? 'Your free trial has ended. Upgrade to Premium for unlimited '
+              'AI quizzes from your PDFs.'
+        : null;
     await QuizUpgradeSheet.show(context, subtitle: subtitle);
   }
 
@@ -105,6 +121,9 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
   String _status = '';
   double _progress = 0;
   final _shortAnswer = TextEditingController();
+
+  /// What has been typed or tapped on the current identification item.
+  final _identDraft = IdentificationDraft();
   Timer? _timer;
   Duration _remaining = Duration.zero;
   bool _revealed = false;
@@ -238,40 +257,89 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       for (final page in notePages)
         if (pagesToExtract.contains(page.pageIndex)) page,
     ];
+    if (_config.origin == QuizOrigin.document) {
+      await _generateFromDocument(
+        ai: ai,
+        passages: passages,
+        selectedPages: selectedPages,
+        pagesToExtract: pagesToExtract,
+      );
+      return;
+    }
+    // Each selected kind gets an exact share of the count, so "10 questions,
+    // three kinds" is 4 + 3 + 3 and not whatever the model felt like.
+    final quotas = allocateKinds(_config.count, _config.kinds);
+    final identQuota = quotas[QuizKind.identification] ?? 0;
+
     // Identification first, and for free: a figure's labels are already in the
     // PDF's text layer with their boxes, so those questions need no model at
     // all. Only what is left over is worth spending page images on — and this
     // still works when the API is rate-limited.
     final harvested = <QuizQuestion>[];
     var harvest = const FigureHarvest.empty();
-    if (_config.kinds.contains(QuizKind.identification)) {
+    if (identQuota > 0) {
       if (mounted) {
         setState(() {
           _status = 'Reading figure labels…';
           _progress = 0.45;
         });
       }
-      harvest = await ref.read(quizSourceLocatorProvider).figureQuestions(
+      harvest = await ref
+          .read(quizSourceLocatorProvider)
+          .figureQuestions(
             selectedPages,
-            maxQuestions: _config.count,
+            maxQuestions: identQuota,
             backgrounds: ref.read(pageBackgroundServiceProvider),
+            mode: _config.identificationMode,
           );
-      harvested.addAll(harvest.questions);
+      harvested.addAll(harvest.questions.take(identQuota));
       debugPrint(
         'Harvested ${harvested.length} labelled figure questions: '
         '${harvest.pagesWithFigure} pages had an illustration, '
         '${harvest.pagesWithText} of ${harvest.pagesRead} had text',
       );
+      if (!mounted) return;
+      // Too few labelled figures: draw label-free diagrams for the gap.
+      final short = identQuota - harvested.length;
+      if (short > 0) {
+        harvested.addAll(
+          await _fillWithDiagrams(
+            need: short,
+            passages: passages,
+            pages: selectedPages,
+            harvest: harvest,
+          ),
+        );
+      }
+      if (!mounted) return;
+      // Still short: the other kinds take the rest, so the total holds.
+      shiftQuota(
+        quotas,
+        QuizKind.identification,
+        identQuota - harvested.length,
+      );
     }
     if (!mounted) return;
 
-    final remaining = _config.count - harvested.length;
-    // Identification-only and the figures covered it: nothing to ask for.
-    final aiKinds = {
-      for (final kind in _config.kinds)
-        if (kind != QuizKind.identification || remaining > 0) kind,
+    // The model never writes identification items: on a page image it can
+    // only point at a printed label, which is the answer in plain sight.
+    final aiQuotas = {
+      for (final e in quotas.entries)
+        if (e.key != QuizKind.identification && e.value > 0) e.key: e.value,
     };
-    if (remaining <= 0 && aiKinds.length <= 1) {
+    final remaining = aiQuotas.values.fold<int>(0, (a, b) => a + b);
+    if (remaining <= 0) {
+      if (harvested.isEmpty) {
+        setState(() {
+          _phase = _Phase.setup;
+          _status = '';
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(_noFiguresOnlyMessage(harvest))),
+        );
+        return;
+      }
+      await ref.read(quizQueueProvider.notifier).remove(widget.documentId);
       await _finishWithQuestions(harvested);
       return;
     }
@@ -286,7 +354,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     }
     if (!mounted) return;
     setState(() {
-      _status = 'Asking Notably...';
+      _status = 'Asking Navie...';
       _progress = 0.88;
     });
     List<QuizQuestion> questions;
@@ -294,7 +362,11 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       questions = await generateExamQuiz(
         passages: passages,
         images: images,
-        config: _config.copyWith(count: remaining),
+        config: _config.copyWith(
+          count: remaining,
+          kinds: aiQuotas.keys.toSet(),
+        ),
+        quotas: aiQuotas,
         ai: ai,
       );
     } catch (e) {
@@ -333,7 +405,8 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     if (!mounted) return;
     await ref.read(quizQueueProvider.notifier).remove(widget.documentId);
     if (!mounted) return;
-    questions = [...harvested, ...questions];
+    // Random order across kinds too, not diagrams first then the rest.
+    questions = [...harvested, ...questions]..shuffle();
     if (questions.isEmpty) {
       setState(() {
         _phase = _Phase.setup;
@@ -359,6 +432,192 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       return;
     }
     await _finishWithQuestions(questions);
+  }
+
+  /// Quiz from the questions the document already has, answer key and all.
+  ///
+  /// Separate from the generate path because almost nothing there applies:
+  /// no figure harvest (a worksheet's questions are its own), no exam-style
+  /// filter (the author's "Which of the following" is the author's call), and
+  /// an empty result means "no questions here", not "try again".
+  Future<void> _generateFromDocument({
+    required AiQuizGenerator ai,
+    required List<SourcePassage> passages,
+    required List<NotePage> selectedPages,
+    required Set<int> pagesToExtract,
+  }) async {
+    final backgrounds = ref.read(pageBackgroundServiceProvider);
+    final images = <QuizSourceImage>[];
+    // Page images matter more here than anywhere: extracted text turns ½ and
+    // ° into "�", and a problem set read without them has the wrong numbers.
+    if (selectedPages.any(backgrounds.hasBackground)) {
+      images.addAll(await _pageImagesForQuiz(selectedPages, backgrounds));
+    }
+    if (!mounted) return;
+    setState(() {
+      _status = 'Finding the questions and answers…';
+      _progress = 0.88;
+    });
+    List<QuizQuestion> questions;
+    try {
+      questions = await extractDocumentQuiz(
+        passages: passages,
+        images: images,
+        config: _config,
+        ai: ai,
+      );
+    } catch (e) {
+      debugPrint('Document quiz failed: $e');
+      if (!mounted) return;
+      setState(() {
+        _phase = _Phase.setup;
+        _status = '';
+      });
+      if (isQuizNetworkError(e)) {
+        await _queueCurrent();
+        await _showNetworkError(
+          'Could not reach the internet. Check Wi-Fi or mobile data. '
+          'This quiz is queued and will generate when you are back online.',
+        );
+        return;
+      }
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(_aiFailureMessage(e))));
+      return;
+    }
+    if (!mounted) return;
+    await ref.read(quizQueueProvider.notifier).remove(widget.documentId);
+    if (!mounted) return;
+    if (questions.isEmpty) {
+      setState(() {
+        _phase = _Phase.setup;
+        _status = '';
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'No questions found on these pages. Pick the pages with the '
+            'questions, or switch to "Write new questions".',
+          ),
+        ),
+      );
+      return;
+    }
+    await _finishWithQuestions(questions);
+  }
+
+  /// Why an identification-only quiz produced nothing.
+  String _noFiguresOnlyMessage(FigureHarvest harvest) {
+    if (harvest.hasNoTextLayer) {
+      return 'These pages are images, so there are no labels to read, and no '
+          'diagram could be drawn from them. Add another question type, or '
+          'pick pages from a PDF with selectable text.';
+    }
+    return 'No labelled diagrams on these pages, and no new diagram passed '
+        'the checks. Add another question type, or pick pages with figures.';
+  }
+
+  /// Draws label-free diagrams for up to [need] identification questions.
+  ///
+  /// Only reached when the pages' own figures fall short. Each picture is
+  /// drawn from the page text (the PDF figure as reference when there is
+  /// one), checked by the Worker, retried once, and then shown to the student
+  /// in the self-check with its labels hidden. Nothing they did not accept,
+  /// and nothing that failed the checks, reaches the quiz.
+  Future<List<QuizQuestion>> _fillWithDiagrams({
+    required int need,
+    required List<SourcePassage> passages,
+    required List<NotePage> pages,
+    required FigureHarvest harvest,
+  }) async {
+    final art = ref.read(identificationArtServiceProvider);
+    if (!art.available || need <= 0) return const [];
+    final mode = _config.identificationMode;
+    final textPages = [
+      for (final p in passages)
+        if (p.sentence.trim().length > 40)
+          QuizSourcePage(pageIndex: p.pageIndex, text: p.sentence),
+    ];
+    if (textPages.isEmpty) return const [];
+    setState(() {
+      _status = 'Choosing what to draw…';
+      _progress = 0.5;
+    });
+    List<ArtConcept> concepts;
+    try {
+      concepts = await art.plan(
+        pages: textPages,
+        concepts: artNeeded(mode, need),
+        documentId: widget.documentId,
+      );
+    } catch (e) {
+      debugPrint('Diagram planning failed: $e');
+      return const [];
+    }
+    final backgrounds = ref.read(pageBackgroundServiceProvider);
+    final diagrams = <GeneratedDiagram>[];
+    for (var i = 0; i < concepts.length; i++) {
+      if (!mounted) return const [];
+      final concept = concepts[i];
+      setState(() {
+        _status = 'Drawing diagram ${i + 1} of ${concepts.length}…';
+        _progress = 0.52 + 0.3 * i / concepts.length;
+      });
+      ({int pageIndex, QuizHighlight box})? reference;
+      for (final f in harvest.figures) {
+        if (f.pageIndex == concept.pageIndex) {
+          reference = f;
+          break;
+        }
+      }
+      AiGatewayImage? referenceImage;
+      if (reference != null) {
+        final page = pages.where((p) => p.pageIndex == reference!.pageIndex);
+        if (page.isNotEmpty) {
+          referenceImage = await renderFigureReference(
+            backgrounds,
+            page.first,
+            reference.box,
+          );
+        }
+      }
+      final text = textPages
+          .where((p) => p.pageIndex == concept.pageIndex)
+          .map((p) => p.text)
+          .join('\n');
+      try {
+        final drawn = await art.draw(
+          concept: concept,
+          mode: mode,
+          sourceText: (text.isEmpty ? textPages.first.text : text).substring(
+            0,
+            math.min(4000, (text.isEmpty ? textPages.first.text : text).length),
+          ),
+          referenceImage: referenceImage,
+          reference: reference,
+          documentId: widget.documentId,
+        );
+        if (drawn != null) diagrams.add(drawn);
+      } on AiGatewayException catch (e) {
+        debugPrint('Diagram request refused: ${e.message}');
+        // Switched off or over today's cap: the next one would be too.
+        break;
+      } catch (e) {
+        debugPrint('Diagram request failed: $e');
+      }
+    }
+    if (!mounted || diagrams.isEmpty) return const [];
+    final kept = await IdentificationReviewSheet.show(
+      context,
+      documentId: widget.documentId,
+      diagrams: diagrams,
+    );
+    return [
+      for (final d in kept)
+        for (final q in withReview(d.questions, accepted: true))
+          if (q.ident?.publishable ?? false) q,
+    ].take(need).toList();
   }
 
   /// Why an identification quiz produced nothing, when the model is also out.
@@ -424,6 +683,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       _index = 0;
       _revealed = false;
       _shortAnswer.clear();
+      _identDraft.clear();
       _startedAt = DateTime.now();
       _phase = _Phase.taking;
       _progress = 1;
@@ -526,7 +786,18 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
         raw.contains('did not return usable')) {
       return raw.replaceFirst(RegExp(r'^StateError:\s*'), '');
     }
-    return 'Gemini could not write this quiz. Check Wi-Fi or mobile data and try again.';
+    // Network errors were handled above, so whatever is left is not the
+    // student's Wi-Fi. Blaming it sent people checking a working connection
+    // while the real reason — a cut-off reply, a server refusal — was hidden.
+    if (error is FormatException) {
+      return "The AI's reply came back cut off. Try again, or pick fewer pages.";
+    }
+    final detail =
+        raw.replaceFirst(RegExp(r'^(StateError|Bad state):\s*'), '').trim();
+    if (error is StateError && detail.isNotEmpty) {
+      return 'Could not write this quiz: $detail';
+    }
+    return 'Could not write this quiz. Try again.';
   }
 
   /// Reads the source once per question, while the quiz is still being built,
@@ -670,7 +941,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (ctx) => _SourcePickerSheet(
+      builder: (ctx) => SourcePickerSheet(
         pageCount: widget.pageCount,
         outline: _outlineTree,
         initial: _config.source,
@@ -736,12 +1007,26 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     _prefetchSource(_index);
   }
 
+  /// Records a graded identification answer (from the answer panel).
+  void _answerIdent(QuizAnswer answer) {
+    if (_revealed) return;
+    setState(() {
+      _answers[_index] = answer;
+      _revealed = true;
+    });
+  }
+
   void _lockIn({bool timedOut = false}) {
     if (_revealed) {
       _next();
       return;
     }
     final q = _current;
+    if (q.ident case final item?) {
+      // Out of time: grade what is there, locally. No model call on a timer.
+      _answerIdent(answerFromParts(gradeDraft(item, _identDraft).parts));
+      return;
+    }
     if (q.kind.isWritten) {
       _submitWritten();
     } else {
@@ -766,8 +1051,15 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       _index++;
       _revealed = _answers.containsKey(_index);
       _shortAnswer.clear();
+      _identDraft.clear();
       if (_answers[_index]?.written != null && _current.kind.isWritten) {
         _shortAnswer.text = _answers[_index]!.written!;
+      }
+      for (final part in _answers[_index]?.parts ?? const <QuizPartAnswer>[]) {
+        if (part.written != null) _identDraft.written[part.targetId] = part.written!;
+        if (part.x != null && part.y != null) {
+          _identDraft.taps.add((x: part.x!, y: part.y!));
+        }
       }
     });
     if (_config.perQuestionLimit != null) _armTimer();
@@ -873,6 +1165,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       _index = 0;
       _revealed = false;
       _shortAnswer.clear();
+      _identDraft.clear();
       _startedAt = DateTime.now();
       _phase = _Phase.taking;
     });
@@ -890,6 +1183,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
         _index = 0;
         _revealed = false;
         _shortAnswer.clear();
+      _identDraft.clear();
         _status = '';
       });
       unawaited(_openHistory());
@@ -898,7 +1192,8 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     Navigator.of(context).maybePop();
   }
 
-  int get _correctCount => _answers.values.where((a) => a.correct).length;
+  /// Partial credit counts: a diagram with 3 of 4 parts right is worth 0.75.
+  double get _points => _answers.values.fold(0.0, (n, a) => n + a.points);
 
   @override
   Widget build(BuildContext context) {
@@ -991,7 +1286,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
                     _Phase.taking =>
                       'Question ${_index + 1} of ${_questions.length}',
                     _Phase.results =>
-                      '$_correctCount / ${_questions.length} correct',
+                      '${_scoreText(_points)} / ${_questions.length} correct',
                   },
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -1041,6 +1336,8 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
               timer: _remaining,
               showTimer: _config.timer != QuizTimerMode.off,
               shortAnswer: _shortAnswer,
+              identDraft: _identDraft,
+              onIdentAnswered: _answerIdent,
               onPick: _pick,
               onSubmitWritten: _submitWritten,
               onNext: _next,
@@ -1134,6 +1431,7 @@ class _SetupView extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = context.tokens;
     final wide = MediaQuery.sizeOf(context).width >= AppBreakpoints.phone;
+    final fromDocument = config.origin == QuizOrigin.document;
     return Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
@@ -1173,14 +1471,18 @@ class _SetupView extends StatelessWidget {
                         ),
                       ),
                       Text(
-                        'AI-formulated from $title',
+                        fromDocument
+                            ? 'From the questions in $title'
+                            : 'AI-formulated from $title',
                         style: TextStyle(fontSize: 13, color: t.textMuted),
                       ),
                     ],
                   ),
                 ),
                 IconButton(
-                  tooltip: historyEnabled ? 'Quiz history' : 'Quiz history (Premium)',
+                  tooltip: historyEnabled
+                      ? 'Quiz history'
+                      : 'Quiz history (Premium)',
                   onPressed: historyEnabled ? onOpenHistory : null,
                   icon: Icon(
                     Icons.history_rounded,
@@ -1207,8 +1509,33 @@ class _SetupView extends StatelessWidget {
               onCancelQueue: onCancelQueue,
             ),
             const SizedBox(height: 22),
+            Text('QUESTIONS', style: AppTokens.sectionLabel(t.textFaint)),
+            const SizedBox(height: 10),
+            _Segmented<QuizOrigin>(
+              value: config.origin,
+              labels: const {
+                QuizOrigin.generate: 'Write new questions',
+                QuizOrigin.document: "Use the document's",
+              },
+              onChanged: (o) => onChanged(config.copyWith(origin: o)),
+            ),
+            const SizedBox(height: 8),
             Text(
-              'NUMBER OF QUESTIONS',
+              fromDocument
+                  ? 'For worksheets, problem sets and past papers. Each '
+                        'question keeps its wording and options. Answers come '
+                        "from the document's key; any question without one is "
+                        'solved for you, with the working shown.'
+                  : 'New exam questions written from the material.',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.45,
+                color: t.textMuted,
+              ),
+            ),
+            const SizedBox(height: 22),
+            Text(
+              fromDocument ? 'AT MOST' : 'NUMBER OF QUESTIONS',
               style: AppTokens.sectionLabel(t.textFaint),
             ),
             const SizedBox(height: 10),
@@ -1225,44 +1552,70 @@ class _SetupView extends StatelessWidget {
                   ),
               ],
             ),
-            const SizedBox(height: 22),
-            Text('QUESTION TYPES', style: AppTokens.sectionLabel(t.textFaint)),
-            const SizedBox(height: 8),
-            _TypeTile(
-              label: 'Multiple choice',
-              selected: config.kinds.contains(QuizKind.multipleChoice),
-              onTap: () =>
-                  onChanged(_toggleKind(config, QuizKind.multipleChoice)),
-            ),
-            _TypeTile(
-              label: 'True / false',
-              selected: config.kinds.contains(QuizKind.trueFalse),
-              onTap: () => onChanged(_toggleKind(config, QuizKind.trueFalse)),
-            ),
-            _TypeTile(
-              label: 'Short answer',
-              selected: config.kinds.contains(QuizKind.shortAnswer),
-              onTap: () => onChanged(_toggleKind(config, QuizKind.shortAnswer)),
-            ),
-            _TypeTile(
-              label: 'Identification',
-              subtitle: 'Name the marked part of a diagram',
-              selected: config.kinds.contains(QuizKind.identification),
-              onTap: () =>
-                  onChanged(_toggleKind(config, QuizKind.identification)),
-            ),
-            const SizedBox(height: 18),
-            Text('DIFFICULTY', style: AppTokens.sectionLabel(t.textFaint)),
-            const SizedBox(height: 10),
-            _Segmented<QuizDifficulty>(
-              value: config.difficulty,
-              labels: const {
-                QuizDifficulty.easy: 'Easy',
-                QuizDifficulty.medium: 'Medium',
-                QuizDifficulty.hard: 'Hard',
-              },
-              onChanged: (d) => onChanged(config.copyWith(difficulty: d)),
-            ),
+            if (!fromDocument) ...[
+              const SizedBox(height: 22),
+              Text(
+                'QUESTION TYPES',
+                style: AppTokens.sectionLabel(t.textFaint),
+              ),
+              const SizedBox(height: 8),
+              _TypeTile(
+                label: 'Multiple choice',
+                selected: config.kinds.contains(QuizKind.multipleChoice),
+                onTap: () =>
+                    onChanged(_toggleKind(config, QuizKind.multipleChoice)),
+              ),
+              _TypeTile(
+                label: 'True / false',
+                selected: config.kinds.contains(QuizKind.trueFalse),
+                onTap: () => onChanged(_toggleKind(config, QuizKind.trueFalse)),
+              ),
+              _TypeTile(
+                label: 'Short answer',
+                selected: config.kinds.contains(QuizKind.shortAnswer),
+                onTap: () =>
+                    onChanged(_toggleKind(config, QuizKind.shortAnswer)),
+              ),
+              _TypeTile(
+                label: 'Identification',
+                subtitle: 'Name the marked part of a diagram',
+                selected: config.kinds.contains(QuizKind.identification),
+                onTap: () =>
+                    onChanged(_toggleKind(config, QuizKind.identification)),
+              ),
+              if (config.kinds.contains(QuizKind.identification))
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(0, 2, 0, 10),
+                  child: _Segmented<IdentificationMode>(
+                    value: config.identificationMode,
+                    labels: {
+                      for (final m in IdentificationMode.values) m: m.label,
+                    },
+                    onChanged: (m) =>
+                        onChanged(config.copyWith(identificationMode: m)),
+                  ),
+                ),
+              _TypeTile(
+                label: 'Problem solving',
+                subtitle:
+                    'Calculations using the formulas, with worked solutions',
+                selected: config.kinds.contains(QuizKind.problemSolving),
+                onTap: () =>
+                    onChanged(_toggleKind(config, QuizKind.problemSolving)),
+              ),
+              const SizedBox(height: 18),
+              Text('DIFFICULTY', style: AppTokens.sectionLabel(t.textFaint)),
+              const SizedBox(height: 10),
+              _Segmented<QuizDifficulty>(
+                value: config.difficulty,
+                labels: const {
+                  QuizDifficulty.easy: 'Easy',
+                  QuizDifficulty.medium: 'Medium',
+                  QuizDifficulty.hard: 'Hard',
+                },
+                onChanged: (d) => onChanged(config.copyWith(difficulty: d)),
+              ),
+            ],
             const SizedBox(height: 18),
             ListTile(
               contentPadding: EdgeInsets.zero,
@@ -1292,7 +1645,7 @@ class _SetupView extends StatelessWidget {
             const SizedBox(height: 28),
             FilledButton.icon(
               onPressed:
-                  config.kinds.isEmpty ||
+                  !config.canStart ||
                       (config.source.mode == QuizSourceMode.sections &&
                           config.source.sectionIds.isEmpty)
                   ? null
@@ -1308,11 +1661,12 @@ class _SetupView extends StatelessWidget {
               icon: Icon(
                 online ? Icons.auto_awesome_rounded : Icons.schedule_rounded,
               ),
-              label: Text(
-                online
-                    ? 'Generate ${config.count}-question quiz'
-                    : 'Queue ${config.count}-question quiz',
-              ),
+              label: Text(switch ((online, fromDocument)) {
+                (true, true) => "Quiz me on the document's questions",
+                (false, true) => "Queue quiz from the document's questions",
+                (true, false) => 'Generate ${config.count}-question quiz',
+                (false, false) => 'Queue ${config.count}-question quiz',
+              }),
             ),
           ],
         ),
@@ -1668,6 +2022,8 @@ class _TakingView extends StatelessWidget {
     required this.timer,
     required this.showTimer,
     required this.shortAnswer,
+    required this.identDraft,
+    required this.onIdentAnswered,
     required this.onPick,
     required this.onSubmitWritten,
     required this.onNext,
@@ -1684,6 +2040,8 @@ class _TakingView extends StatelessWidget {
   final Duration timer;
   final bool showTimer;
   final TextEditingController shortAnswer;
+  final IdentificationDraft identDraft;
+  final ValueChanged<QuizAnswer> onIdentAnswered;
   final ValueChanged<int> onPick;
   final VoidCallback onSubmitWritten;
   final VoidCallback onNext;
@@ -1701,17 +2059,17 @@ class _TakingView extends StatelessWidget {
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: tablet ? 860 : 720),
         child: ListView(
-          padding: EdgeInsets.fromLTRB(tablet ? 28 : 20, 12, tablet ? 28 : 20, 40),
+          padding: EdgeInsets.fromLTRB(
+            tablet ? 28 : 20,
+            12,
+            tablet ? 28 : 20,
+            40,
+          ),
           children: [
             Row(
               children: [
                 Text(
-                  switch (question.kind) {
-                    QuizKind.multipleChoice => 'Multiple choice',
-                    QuizKind.trueFalse => 'True / false',
-                    QuizKind.shortAnswer => 'Short answer',
-                    QuizKind.identification => 'Identification',
-                  },
+                  question.kind.label,
                   style: TextStyle(
                     fontSize: tablet ? 16 : 14,
                     fontWeight: FontWeight.w600,
@@ -1720,8 +2078,14 @@ class _TakingView extends StatelessWidget {
                 ),
                 const Spacer(),
                 TextButton(
-                  onPressed: () =>
-                      onOpenPage(question.pageIndex, question.sourceTarget),
+                  // The page shows the printed labels: opening it before
+                  // answering an identification item is reading the answer.
+                  onPressed: question.kind.needsFigure && !revealed
+                      ? null
+                      : () => onOpenPage(
+                          question.pageIndex,
+                          question.sourceTarget,
+                        ),
                   // The pen says the answer has been found on that page, so
                   // the student knows there is something to be shown.
                   child: Row(
@@ -1772,7 +2136,18 @@ class _TakingView extends StatelessWidget {
               ),
             ),
             SizedBox(height: tablet ? 22 : 18),
-            if (question.kind.needsFigure) ...[
+            if (question.ident != null)
+              IdentificationAnswerPanel(
+                key: ValueKey('ident-$index'),
+                documentId: documentId,
+                question: question,
+                draft: identDraft,
+                revealed: revealed,
+                answer: answer,
+                onAnswered: onIdentAnswered,
+                tablet: tablet,
+              )
+            else if (question.kind.needsFigure) ...[
               QuizFigureView(
                 documentId: documentId,
                 question: question,
@@ -1780,7 +2155,9 @@ class _TakingView extends StatelessWidget {
               ),
               SizedBox(height: tablet ? 20 : 16),
             ],
-            if (question.choices.isNotEmpty)
+            if (question.ident != null)
+              const SizedBox.shrink()
+            else if (question.choices.isNotEmpty)
               for (var i = 0; i < question.choices.length; i++)
                 _ChoiceTile(
                   letter: letters[i],
@@ -1823,6 +2200,10 @@ class _TakingView extends StatelessWidget {
                     Text(
                       (answer?.correct ?? false)
                           ? 'Correct — ${question.acceptedAnswer}'
+                          : (answer?.score ?? 0) > 0
+                          ? '${answer!.parts.where((p) => p.correct).length} of '
+                                '${answer!.parts.length} right — '
+                                '${question.acceptedAnswer}'
                           : 'Answer — ${question.acceptedAnswer}',
                       style: TextStyle(
                         fontSize: tablet ? 18 : 15,
@@ -1832,9 +2213,15 @@ class _TakingView extends StatelessWidget {
                             : t.text,
                       ),
                     ),
+                    if (question.answerOrigin case final origin?) ...[
+                      const SizedBox(height: 6),
+                      QuizAnswerOriginNote(origin: origin, tablet: tablet),
+                    ],
                     const SizedBox(height: 8),
                     Text(
-                      'Explanation',
+                      question.kind == QuizKind.problemSolving
+                          ? 'Solution'
+                          : 'Explanation',
                       style: TextStyle(
                         fontWeight: FontWeight.w600,
                         fontSize: tablet ? 14 : 12,
@@ -1961,10 +2348,7 @@ class _ChoiceTile extends StatelessWidget {
                 Expanded(
                   child: Text(
                     label,
-                    style: TextStyle(
-                      fontSize: tablet ? 19 : 15,
-                      height: 1.35,
-                    ),
+                    style: TextStyle(fontSize: tablet ? 19 : 15, height: 1.35),
                   ),
                 ),
                 if (revealed && correct)
@@ -2001,16 +2385,21 @@ class _ResultsView extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = context.tokens;
     final tablet = _quizIsTablet(context);
-    final correct = answers.values.where((a) => a.correct).length;
+    final points = answers.values.fold<double>(0, (n, a) => n + a.points);
     final pct = questions.isEmpty
         ? 0
-        : (correct * 100 / questions.length).round();
+        : (points * 100 / questions.length).round();
     return Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: tablet ? 860 : 720),
         child: ListView(
-          padding: EdgeInsets.fromLTRB(tablet ? 28 : 20, 24, tablet ? 28 : 20, 40),
+          padding: EdgeInsets.fromLTRB(
+            tablet ? 28 : 20,
+            24,
+            tablet ? 28 : 20,
+            40,
+          ),
           children: [
             Text(
               '$pct%',
@@ -2021,12 +2410,9 @@ class _ResultsView extends StatelessWidget {
               ),
             ),
             Text(
-              '$correct of ${questions.length} correct',
+              '${_scoreText(points)} of ${questions.length} correct',
               textAlign: TextAlign.center,
-              style: AppTokens.mono(
-                size: tablet ? 16 : 14,
-                color: t.textMuted,
-              ),
+              style: AppTokens.mono(size: tablet ? 16 : 14, color: t.textMuted),
             ),
             const SizedBox(height: 22),
             FilledButton(
@@ -2085,227 +2471,6 @@ class _ResultsView extends StatelessWidget {
           ],
         ),
       ),
-    );
-  }
-}
-
-class _SourcePickerSheet extends StatefulWidget {
-  const _SourcePickerSheet({
-    required this.pageCount,
-    required this.outline,
-    required this.initial,
-  });
-
-  final int pageCount;
-  final List<OutlineNode> outline;
-  final QuizSource initial;
-
-  @override
-  State<_SourcePickerSheet> createState() => _SourcePickerSheetState();
-}
-
-class _SourcePickerSheetState extends State<_SourcePickerSheet> {
-  late QuizSourceMode _mode;
-  late Set<String> _sectionIds;
-  late int _start;
-  late int _end;
-  final _expanded = <String>{};
-
-  @override
-  void initState() {
-    super.initState();
-    _mode = widget.initial.mode;
-    _sectionIds = OutlineNode.expandSelection(
-      widget.initial.sectionIds,
-      roots: widget.outline,
-    );
-    _start = widget.initial.startPage ?? 0;
-    _end = widget.initial.endPage ?? math.max(0, widget.pageCount - 1);
-    for (final root in widget.outline) {
-      _expanded.add(root.id);
-    }
-    if (widget.outline.isEmpty && _mode == QuizSourceMode.sections) {
-      _mode = QuizSourceMode.all;
-    }
-  }
-
-  QuizSource _current() => switch (_mode) {
-    QuizSourceMode.all => const QuizSource(),
-    QuizSourceMode.sections => QuizSource(
-      mode: QuizSourceMode.sections,
-      sectionIds: _sectionIds,
-    ),
-    QuizSourceMode.pageRange => QuizSource(
-      mode: QuizSourceMode.pageRange,
-      startPage: math.min(_start, _end),
-      endPage: math.max(_start, _end),
-    ),
-  };
-
-  @override
-  Widget build(BuildContext context) {
-    final t = context.tokens;
-    final height = MediaQuery.sizeOf(context).height * 0.72;
-    return SizedBox(
-      height: height,
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'Source pages',
-                    style: TextStyle(
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
-                      color: t.text,
-                    ),
-                  ),
-                ),
-                TextButton(
-                  onPressed: () => Navigator.pop(context, _current()),
-                  child: const Text('Done'),
-                ),
-              ],
-            ),
-          ),
-          Expanded(
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
-              children: [
-                _modeTile(
-                  context,
-                  mode: QuizSourceMode.all,
-                  title: 'All pages',
-                  subtitle: '${widget.pageCount} in this document',
-                ),
-                if (widget.outline.isNotEmpty)
-                  _modeTile(
-                    context,
-                    mode: QuizSourceMode.sections,
-                    title: 'Chapters and sections',
-                    subtitle: 'Use the document table of contents',
-                  ),
-                _modeTile(
-                  context,
-                  mode: QuizSourceMode.pageRange,
-                  title: 'Page range',
-                  subtitle: widget.pageCount == 0
-                      ? 'No pages'
-                      : 'Pages ${_start + 1}–${_end + 1}',
-                ),
-                if (_mode == QuizSourceMode.pageRange &&
-                    widget.pageCount > 1) ...[
-                  const SizedBox(height: 8),
-                  Text('FROM', style: AppTokens.sectionLabel(t.textFaint)),
-                  Slider(
-                    value: _start.toDouble(),
-                    min: 0,
-                    max: (widget.pageCount - 1).toDouble(),
-                    divisions: widget.pageCount - 1,
-                    label: '${_start + 1}',
-                    onChanged: (v) => setState(() {
-                      _start = v.round();
-                      if (_end < _start) _end = _start;
-                    }),
-                  ),
-                  Text('TO', style: AppTokens.sectionLabel(t.textFaint)),
-                  Slider(
-                    value: _end.toDouble(),
-                    min: 0,
-                    max: (widget.pageCount - 1).toDouble(),
-                    divisions: widget.pageCount - 1,
-                    label: '${_end + 1}',
-                    onChanged: (v) => setState(() {
-                      _end = v.round();
-                      if (_start > _end) _start = _end;
-                    }),
-                  ),
-                ],
-                if (_mode == QuizSourceMode.sections &&
-                    widget.outline.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  Text('SECTIONS', style: AppTokens.sectionLabel(t.textFaint)),
-                  const SizedBox(height: 6),
-                  for (final node in widget.outline) _sectionRow(node),
-                ],
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _modeTile(
-    BuildContext context, {
-    required QuizSourceMode mode,
-    required String title,
-    required String subtitle,
-  }) {
-    final t = context.tokens;
-    final selected = _mode == mode;
-    return ListTile(
-      leading: Icon(
-        selected
-            ? Icons.radio_button_checked_rounded
-            : Icons.radio_button_off_rounded,
-        color: selected ? t.premiumText : t.textMuted,
-      ),
-      title: Text(title),
-      subtitle: Text(subtitle),
-      onTap: () => setState(() => _mode = mode),
-    );
-  }
-
-  Widget _sectionRow(OutlineNode node) {
-    final t = context.tokens;
-    final subtree = node.subtreeIds;
-    final selectedCount = subtree.where(_sectionIds.contains).length;
-    final checked = selectedCount == subtree.length;
-    final partial = selectedCount > 0 && !checked;
-    final open = _expanded.contains(node.id);
-    final indent = 8.0 + node.depth.clamp(0, 5) * 14.0;
-    return Column(
-      children: [
-        ListTile(
-          contentPadding: EdgeInsets.fromLTRB(indent, 0, 8, 0),
-          leading: Icon(
-            checked
-                ? Icons.check_box_rounded
-                : partial
-                ? Icons.indeterminate_check_box_rounded
-                : Icons.check_box_outline_blank_rounded,
-            color: checked || partial ? t.premiumText : t.textMuted,
-          ),
-          title: Text(node.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-          subtitle: Text(
-            'p.${node.pageNumber}',
-            style: AppTokens.mono(size: 11, color: t.textFaint),
-          ),
-          trailing: node.hasChildren
-              ? IconButton(
-                  tooltip: open ? 'Collapse' : 'Expand',
-                  onPressed: () => setState(() {
-                    if (!_expanded.add(node.id)) _expanded.remove(node.id);
-                  }),
-                  icon: Icon(
-                    open
-                        ? Icons.expand_more_rounded
-                        : Icons.chevron_right_rounded,
-                    color: t.textMuted,
-                  ),
-                )
-              : null,
-          onTap: () => setState(() {
-            _sectionIds = OutlineNode.toggleSubtree(_sectionIds, node);
-          }),
-        ),
-        if (open)
-          for (final child in node.children) _sectionRow(child),
-      ],
     );
   }
 }

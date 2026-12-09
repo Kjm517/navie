@@ -51,6 +51,7 @@ class FlashcardDeckPage extends ConsumerWidget {
                                 builder: (_) => FlashcardStudyPage(
                                   deckId: deckId,
                                   deckTitle: deck.deck.title,
+                                  documentId: deck.deck.documentId,
                                 ),
                               ),
                             )

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../../core/ai/gemini_service.dart';
 import 'quiz_align.dart';
+import 'quiz_distribution.dart';
 import '../../../core/sync/user_telemetry.dart';
 import 'quiz_models.dart';
 import 'quiz_quality.dart';
@@ -39,39 +40,93 @@ Future<List<QuizQuestion>> generateExamQuiz({
   required AiQuizGenerator ai,
   String? additionalInstructions,
   List<QuizSourceImage> images = const [],
+  /// Exact questions per kind. When given, each round asks for what is still
+  /// missing kind by kind, and a kind the model under-delivers is backfilled
+  /// from the others' extras so the total holds. See quiz_distribution.dart.
+  Map<QuizKind, int>? quotas,
+  /// Deals the final order; injectable so tests get a stable one.
+  Random? random,
 }) async {
-  final pages = compactQuizPages(passages);
+  // Calculation problems live in formulas and worked examples, which the
+  // prose filter in [compactQuizPages] throws away: "D = P / sin(180°/N)" has
+  // no verb and is under forty characters. Those pages go in whole.
+  final pages = config.kinds.contains(QuizKind.problemSolving)
+      ? documentQuizPages(passages, maxChars: 18000, maxPageChars: 4000)
+      : compactQuizPages(passages);
   if (pages.isEmpty && images.isEmpty) {
-    throw StateError(
-      'No readable text or page images to quiz from.',
-    );
+    throw StateError('No readable text or page images to quiz from.');
   }
   await loadQuizStopWords();
 
   final wanted = config.count;
   final kept = <QuizQuestion>[];
   final seen = <String>{};
+  final split = quotas == null
+      ? null
+      : {
+          for (final e in quotas.entries)
+            if (e.value > 0) e.key: e.value,
+        };
+  final byKind = <QuizKind, List<QuizQuestion>>{};
+  int filled() => split == null
+      ? kept.length
+      : split.entries.fold<int>(
+          0,
+          (n, e) => n + min(e.value, byKind[e.key]?.length ?? 0),
+        );
 
-  for (var round = 0; round < 3 && kept.length < wanted; round++) {
-    final need = wanted - kept.length;
-    final ask = round == 0 ? quizOversampleCount(wanted) : min(wanted, need + 4);
-    var extra = additionalInstructions;
+  for (var round = 0; round < 3 && filled() < wanted; round++) {
+    final need = wanted - filled();
+    final ask = round == 0
+        ? quizOversampleCount(wanted)
+        : min(wanted, need + 4);
+    // What each kind still lacks. Asking for "N questions of these kinds"
+    // left the split to the model; naming the count per kind does not.
+    final missing = split == null
+        ? null
+        : {
+            for (final e in split.entries)
+              if (e.value > (byKind[e.key]?.length ?? 0))
+                e.key: e.value - (byKind[e.key]?.length ?? 0),
+          };
+    final splitLine = missing == null || missing.isEmpty
+        ? null
+        : 'Split the questions by kind, exactly: '
+              '${missing.entries.map((e) => '${round == 0 ? quizOversampleCount(e.value) : e.value + 1} ${e.key.name}').join(', ')}.';
+    var extra = [
+      if (additionalInstructions != null &&
+          additionalInstructions.trim().isNotEmpty)
+        additionalInstructions.trim(),
+      ?splitLine,
+    ].join('\n\n');
     if (seen.isNotEmpty) {
       final avoid = seen.take(24).map((p) => '- $p').join('\n');
       extra = [
-        if (additionalInstructions != null &&
-            additionalInstructions.trim().isNotEmpty)
-          additionalInstructions.trim(),
+        if (extra.isNotEmpty) extra,
         'Do not repeat these questions:\n$avoid',
         'Write $ask NEW questions. Return exactly $ask items.',
       ].join('\n\n');
     }
-    final raw = await ai.generate(
-      textPages: pages,
-      images: images,
-      config: config.copyWith(count: ask),
-      additionalInstructions: extra,
-    );
+    final List<QuizQuestion> raw;
+    try {
+      raw = await ai.generate(
+        textPages: pages,
+        images: images,
+        config: config.copyWith(
+          count: ask,
+          kinds: missing == null || missing.isEmpty
+              ? null
+              : missing.keys.toSet(),
+        ),
+        additionalInstructions: extra.isEmpty ? null : extra,
+      );
+    } on FormatException catch (e) {
+      // One unreadable reply (cut off, prose instead of JSON) costs a round,
+      // not the quiz: the next round asks again, and only when every round
+      // fails does the student see an error.
+      debugPrint('Quiz round ${round + 1}: unreadable reply ($e)');
+      continue;
+    }
     final batch = keepRequestedKinds(
       keepExamStyle(alignQuestionsToSource(raw, pages)),
       config.kinds,
@@ -84,29 +139,289 @@ Future<List<QuizQuestion>> generateExamQuiz({
       final key = q.prompt.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
       if (key.isEmpty || !seen.add(key)) continue;
       kept.add(q);
-      if (kept.length >= wanted) break;
+      byKind.putIfAbsent(q.kind, () => []).add(q);
+      if (split == null && kept.length >= wanted) break;
     }
   }
 
   if (kept.isEmpty) {
-    throw StateError(
-      'Gemini did not return usable exam questions. Try again.',
-    );
+    throw StateError('Gemini did not return usable exam questions. Try again.');
   }
-  return kept.take(wanted).toList();
+  final quiz = split != null
+      ? fillQuotas(total: wanted, quotas: split, pools: byKind)
+      : kept.take(wanted).toList();
+  // The model writes in source order — problem 1 of the handout first, then
+  // problem 2 — and the quotas group by kind. A practice exam that follows
+  // the book page by page is easier than it should be, so the order is
+  // dealt fresh. Document quizzes do not come through here; they keep the
+  // author's order.
+  return quiz..shuffle(random ?? Random());
 }
 
 List<QuizQuestion> keepExamStyle(List<QuizQuestion> questions) => [
-      for (final q in questions)
-        if (isExamStyleQuestion(q)) q,
-    ];
+  for (final q in questions)
+    if (isExamStyleQuestion(q)) q,
+];
 
 List<QuizQuestion> keepRequestedKinds(
   List<QuizQuestion> questions,
   Set<QuizKind> kinds,
 ) {
   if (kinds.isEmpty) return questions;
-  return [for (final q in questions) if (kinds.contains(q.kind)) q];
+  return [
+    for (final q in questions)
+      if (kinds.contains(q.kind)) q,
+  ];
+}
+
+/// Builds a quiz from the questions the document already contains.
+///
+/// Worksheets, past papers and problem sets are the student's real exam
+/// material; rewriting them would throw away exactly what they want to
+/// practise. Each question keeps its wording, its options and their order.
+/// Where the document has an answer key, that key is used as-is; where it
+/// does not, the model solves the item and says so (see [QuizAnswerOrigin]).
+///
+/// [QuizConfig.count] is a ceiling here, not a target: a 15-item worksheet
+/// makes a 15-question quiz, and nothing is invented to fill the gap.
+Future<List<QuizQuestion>> extractDocumentQuiz({
+  required List<SourcePassage> passages,
+  required QuizConfig config,
+  required AiQuizGenerator ai,
+  List<QuizSourceImage> images = const [],
+}) async {
+  final pages = documentQuizPages(passages);
+  if (pages.isEmpty && images.isEmpty) {
+    throw StateError('No readable text or page images to find questions in.');
+  }
+  await loadQuizStopWords();
+
+  final wanted = config.count;
+  final kept = <QuizQuestion>[];
+  final seen = <String>{};
+  String? extra;
+  // A long problem set can run past the output limit. Only then is another
+  // round worth paying for — asking "any more?" of a finished worksheet costs
+  // a call that returns [].
+  for (var round = 0; round < 3 && kept.length < wanted; round++) {
+    final batch = await ai.extractFromDocument(
+      textPages: pages,
+      images: images,
+      maxQuestions: wanted - kept.length,
+      additionalInstructions: extra,
+    );
+    var added = 0;
+    for (final q in batch.questions) {
+      // Review handouts repeat items word for word (the pipe refresher asks
+      // about check valves twice); one copy is enough.
+      final key = q.prompt.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (!seen.add(key)) continue;
+      kept.add(q);
+      added++;
+      if (kept.length >= wanted) break;
+    }
+    debugPrint(
+      'Document quiz round ${round + 1}: parsed ${batch.questions.length}, '
+      'kept $added, truncated ${batch.truncated}',
+    );
+    if (!batch.truncated || added == 0) break;
+    extra =
+        'You have already extracted every question up to and including '
+        'this one:\n"${kept.last.prompt}"\n'
+        'Continue with the questions that come AFTER it in the document. '
+        'Do not repeat any earlier question.';
+  }
+  return kept.take(wanted).toList();
+}
+
+/// Pages for [extractDocumentQuiz], whole rather than filtered.
+///
+/// [compactQuizPages] keeps only sentences that read like teachable prose,
+/// which is exactly what a question is not: numbered stems, option rows and
+/// "1. B  2. D" answer keys would all be thrown away. Answer-key pages are
+/// kept even past the budget, since a key usually sits at the very end of
+/// the file and is the part that matters most.
+List<QuizSourcePage> documentQuizPages(
+  List<SourcePassage> passages, {
+  int maxChars = 40000,
+  int maxPageChars = 6000,
+}) {
+  final all = <QuizSourcePage>[];
+  for (final p in passages) {
+    var text = p.sentence.trim();
+    if (text.isEmpty) continue;
+    if (text.length > maxPageChars) text = text.substring(0, maxPageChars);
+    all.add(QuizSourcePage(pageIndex: p.pageIndex, text: text));
+  }
+  final keys = {
+    for (final page in all)
+      if (looksLikeAnswerKey(page.text)) page.pageIndex,
+  };
+  var budget =
+      maxChars -
+      all
+          .where((p) => keys.contains(p.pageIndex))
+          .fold<int>(0, (n, p) => n + p.text.length);
+  final out = <QuizSourcePage>[];
+  for (final page in all) {
+    if (keys.contains(page.pageIndex)) {
+      out.add(page);
+      continue;
+    }
+    if (page.text.length > budget) continue;
+    out.add(page);
+    budget -= page.text.length;
+  }
+  return out;
+}
+
+final _answerKeyRe = RegExp(
+  r'\banswer\s*key\b|\bkey\s+to\s+(correction|answers)\b|'
+  r'^\s*answers?\s*:?\s*$|\bcorrect\s+answer\s*:',
+  caseSensitive: false,
+  multiLine: true,
+);
+
+/// A page that carries answers: a key, an "Answers" section, or inline
+/// "Correct Answer: B" lines.
+bool looksLikeAnswerKey(String text) => _answerKeyRe.hasMatch(text);
+
+/// Whether a reply was cut off mid-array (MAX_TOKENS), so more items exist.
+bool quizResponseTruncated(String text) {
+  var cleaned = text.trim();
+  if (cleaned.startsWith('```')) {
+    cleaned = cleaned
+        .replaceFirst(RegExp(r'^```\w*\n?'), '')
+        .replaceFirst(RegExp(r'\n?```$'), '')
+        .trim();
+  }
+  final start = cleaned.indexOf('[');
+  if (start < 0) return false;
+  final end = cleaned.lastIndexOf(']');
+  if (end > start) {
+    try {
+      if (jsonDecode(cleaned.substring(start, end + 1)) is List) return false;
+    } catch (_) {}
+  }
+  return true;
+}
+
+/// Parses a document-extraction reply. Malformed items are dropped one by
+/// one, never the whole reply.
+List<QuizQuestion> parseDocumentQuizQuestions(String text) => [
+  for (final item in decodeQuizQuestionArray(text))
+    if (item is Map)
+      if (documentQuestionFromJson(Map<String, dynamic>.from(item))
+          case final q?)
+        q,
+];
+
+final _optionLetter = RegExp(r'^\(?[A-Fa-f][.)]\s+');
+final _itemNumber = RegExp(r'^\d{1,3}\s*[.)]\s+');
+
+/// One extracted item, normalised so the quiz UI can take it as-is.
+///
+/// The model is told the shape, but what it returns for a scanned worksheet
+/// is often a near miss: option letters left on ("B. Globe valve"), a
+/// correctIndex that disagrees with the accepted answer, a letter ("C") as
+/// the answer. Each of those is repaired here rather than losing the item.
+/// Returns null when there is nothing answerable.
+QuizQuestion? documentQuestionFromJson(Map<String, dynamic> json) {
+  final prompt = (json['prompt'] ?? '').toString().trim().replaceFirst(
+    _itemNumber,
+    '',
+  );
+  if (prompt.isEmpty) return null;
+
+  var choices = [
+    for (final c in (json['choices'] as List? ?? const []))
+      if (c.toString().trim() case final text when text.isNotEmpty) text,
+  ];
+  // Strip "A." / "b)" only when every option carries one: an option that
+  // merely begins with a capital and a full stop ("A. niger") is left alone.
+  if (choices.isNotEmpty && choices.every(_optionLetter.hasMatch)) {
+    choices = [for (final c in choices) c.replaceFirst(_optionLetter, '')];
+  }
+
+  var kind = QuizKind.values.firstWhere(
+    (k) => k.name == json['kind'],
+    orElse: () =>
+        choices.length >= 2 ? QuizKind.multipleChoice : QuizKind.shortAnswer,
+  );
+  // A lifted question has no marker on a figure, so it cannot be one.
+  if (kind == QuizKind.identification) kind = QuizKind.shortAnswer;
+
+  var accepted = (json['acceptedAnswer'] ?? '').toString().trim();
+  var correct = (json['correctIndex'] as num?)?.toInt() ?? -1;
+
+  if (kind == QuizKind.trueFalse) {
+    final a = accepted.toLowerCase();
+    final isTrue = a.startsWith('t')
+        ? true
+        : a.startsWith('f')
+        ? false
+        : correct == 0
+        ? true
+        : correct == 1
+        ? false
+        : null;
+    if (isTrue == null) return null;
+    choices = const ['True', 'False'];
+    correct = isTrue ? 0 : 1;
+    accepted = isTrue ? 'True' : 'False';
+  } else if (kind == QuizKind.multipleChoice ||
+      kind == QuizKind.problemSolving) {
+    if (choices.length < 2) {
+      // Options were not readable: still a fair written question.
+      if (accepted.isEmpty) return null;
+      kind = QuizKind.shortAnswer;
+      choices = const [];
+      correct = 0;
+    } else {
+      final byText = _matchChoice(choices, accepted);
+      if (byText >= 0) {
+        // The answer's text is more reliable than its index: models drift
+        // towards 0 when they are unsure, but rarely copy the wrong option.
+        correct = byText;
+      } else if (RegExp(r'^[A-Fa-f]$').hasMatch(accepted)) {
+        correct = accepted.toUpperCase().codeUnitAt(0) - 65;
+      }
+      if (correct < 0 || correct >= choices.length) return null;
+      accepted = choices[correct];
+    }
+  } else {
+    if (accepted.isEmpty) return null;
+    choices = const [];
+    correct = 0;
+  }
+
+  final origin = (json['answerSource'] ?? '').toString().trim().toLowerCase();
+  return QuizQuestion(
+    kind: kind,
+    prompt: prompt,
+    choices: choices,
+    correctIndex: correct,
+    acceptedAnswer: accepted,
+    explanation: (json['explanation'] ?? '').toString().trim(),
+    pageIndex: (json['pageIndex'] as num?)?.toInt() ?? 0,
+    sourceQuote: (json['sourceQuote'] ?? '').toString().trim(),
+    // Anything not plainly claimed as the document's own is treated as the
+    // model's: wrongly calling an AI answer "from your document" is the
+    // mistake that matters.
+    answerOrigin: origin == 'document'
+        ? QuizAnswerOrigin.document
+        : QuizAnswerOrigin.ai,
+  );
+}
+
+int _matchChoice(List<String> choices, String answer) {
+  if (answer.isEmpty) return -1;
+  final a = _norm(answer.replaceFirst(_optionLetter, ''));
+  if (a.isEmpty) return -1;
+  for (var i = 0; i < choices.length; i++) {
+    if (_norm(choices[i]) == a) return i;
+  }
+  return -1;
 }
 
 List<QuizSourcePage> compactQuizPages(
@@ -137,7 +452,8 @@ List<QuizSourcePage> compactQuizPages(
 
 /// Generates quiz questions using the Gemini AI API.
 class AiQuizGenerator {
-  AiQuizGenerator(this._gemini, {Random? random}) : _random = random ?? Random();
+  AiQuizGenerator(this._gemini, {Random? random})
+    : _random = random ?? Random();
 
   final GeminiService _gemini;
   final Random _random;
@@ -157,12 +473,43 @@ class AiQuizGenerator {
       difficulty: _difficultyName(config.difficulty),
       additionalInstructions: additionalInstructions,
     );
-    unawaited(UserTelemetry.recordAiUsage(
-      feature: 'quiz',
-      promptTokens: result.promptTokenCount,
-      outputTokens: result.candidatesTokenCount,
-    ));
+    unawaited(
+      UserTelemetry.recordAiUsage(
+        feature: 'quiz',
+        promptTokens: result.promptTokenCount,
+        outputTokens: result.candidatesTokenCount,
+      ),
+    );
     return _parseResponse(result.text, config);
+  }
+
+  /// Lifts the questions already in the document, with their answers.
+  ///
+  /// [truncated] says the reply was cut off mid-array, which is the one sign
+  /// that the document holds more questions than came back.
+  Future<({List<QuizQuestion> questions, bool truncated})> extractFromDocument({
+    List<QuizSourcePage> textPages = const [],
+    List<QuizSourceImage> images = const [],
+    required int maxQuestions,
+    String? additionalInstructions,
+  }) async {
+    final result = await _gemini.extractDocumentQuiz(
+      textPages: textPages,
+      images: images,
+      maxQuestions: maxQuestions,
+      additionalInstructions: additionalInstructions,
+    );
+    unawaited(
+      UserTelemetry.recordAiUsage(
+        feature: 'quiz',
+        promptTokens: result.promptTokenCount,
+        outputTokens: result.candidatesTokenCount,
+      ),
+    );
+    return (
+      questions: parseDocumentQuizQuestions(result.text),
+      truncated: quizResponseTruncated(result.text),
+    );
   }
 
   /// Generates questions from pre-extracted PDF text.
@@ -205,8 +552,9 @@ class AiQuizGenerator {
       if (item is! Map) continue;
       try {
         questions.add(
-          _parseQuestion(Map<String, dynamic>.from(item))
-              .withShuffledChoices(_random),
+          _parseQuestion(
+            Map<String, dynamic>.from(item),
+          ).withShuffledChoices(_random),
         );
       } catch (e) {
         debugPrint('Skipping malformed quiz question: $e');
@@ -217,18 +565,13 @@ class AiQuizGenerator {
 
   QuizQuestion _parseQuestion(Map<String, dynamic> json) {
     final kindStr = json['kind'] as String? ?? 'multipleChoice';
-    final kind = switch (kindStr) {
-      'multipleChoice' => QuizKind.multipleChoice,
-      'trueFalse' => QuizKind.trueFalse,
-      'shortAnswer' => QuizKind.shortAnswer,
-      'identification' => QuizKind.identification,
-      _ => QuizKind.multipleChoice,
-    };
+    final kind = QuizKind.values.firstWhere(
+      (k) => k.name == kindStr,
+      orElse: () => QuizKind.multipleChoice,
+    );
 
-    final choices = (json['choices'] as List?)
-            ?.map((e) => e.toString())
-            .toList() ??
-        [];
+    final choices =
+        (json['choices'] as List?)?.map((e) => e.toString()).toList() ?? [];
 
     return QuizQuestion(
       kind: kind,
@@ -238,7 +581,9 @@ class AiQuizGenerator {
       acceptedAnswer: json['acceptedAnswer'] as String? ?? '',
       explanation: json['explanation'] as String? ?? '',
       pageIndex: (json['pageIndex'] as num?)?.toInt() ?? 0,
-      sourceQuote: (json['sourceQuote'] ?? json['quote'] ?? '').toString().trim(),
+      sourceQuote: (json['sourceQuote'] ?? json['quote'] ?? '')
+          .toString()
+          .trim(),
       highlight: QuizHighlight.tryParse(
         json['highlight'] ??
             json['bbox'] ??
@@ -249,18 +594,13 @@ class AiQuizGenerator {
     );
   }
 
-  String _kindName(QuizKind kind) => switch (kind) {
-        QuizKind.multipleChoice => 'multipleChoice',
-        QuizKind.trueFalse => 'trueFalse',
-        QuizKind.shortAnswer => 'shortAnswer',
-        QuizKind.identification => 'identification',
-      };
+  String _kindName(QuizKind kind) => kind.name;
 
   String _difficultyName(QuizDifficulty d) => switch (d) {
-        QuizDifficulty.easy => 'easy',
-        QuizDifficulty.medium => 'medium',
-        QuizDifficulty.hard => 'hard',
-      };
+    QuizDifficulty.easy => 'easy',
+    QuizDifficulty.medium => 'medium',
+    QuizDifficulty.hard => 'hard',
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -276,12 +616,49 @@ class LocalQuizGenerator {
   static final _sentenceSplit = RegExp(r'(?<=[.?!])\s+');
   static final _wordSplit = RegExp(r"[^\w']+");
   static const _stop = {
-    'about', 'after', 'also', 'because', 'before', 'being', 'between',
-    'could', 'during', 'every', 'from', 'have', 'their', 'there', 'these',
-    'those', 'through', 'under', 'until', 'using', 'which', 'while', 'with',
-    'would', 'other', 'into', 'than', 'them', 'then', 'this', 'that', 'what',
-    'when', 'where', 'your', 'they', 'were', 'been', 'more', 'some', 'such',
-    'inside', 'across',
+    'about',
+    'after',
+    'also',
+    'because',
+    'before',
+    'being',
+    'between',
+    'could',
+    'during',
+    'every',
+    'from',
+    'have',
+    'their',
+    'there',
+    'these',
+    'those',
+    'through',
+    'under',
+    'until',
+    'using',
+    'which',
+    'while',
+    'with',
+    'would',
+    'other',
+    'into',
+    'than',
+    'them',
+    'then',
+    'this',
+    'that',
+    'what',
+    'when',
+    'where',
+    'your',
+    'they',
+    'were',
+    'been',
+    'more',
+    'some',
+    'such',
+    'inside',
+    'across',
   };
 
   List<QuizQuestion> generate({
@@ -293,10 +670,9 @@ class LocalQuizGenerator {
       for (final raw in passage.sentence.split(_sentenceSplit)) {
         final sentence = raw.trim();
         if (_usable(sentence, config.difficulty)) {
-          sentences.add(SourcePassage(
-            pageIndex: passage.pageIndex,
-            sentence: sentence,
-          ));
+          sentences.add(
+            SourcePassage(pageIndex: passage.pageIndex, sentence: sentence),
+          );
         }
       }
     }
@@ -307,11 +683,15 @@ class LocalQuizGenerator {
     // and an identification item without a figure to point at is unanswerable.
     // Asking for it alone falls back to multiple choice rather than returning
     // an empty quiz.
+    // Problem solving is absent for the same reason: there is no formula to
+    // work from in a single sentence.
     final kinds = {
       for (final kind in config.kinds)
-        if (kind != QuizKind.identification) kind,
+        if (kind != QuizKind.identification && kind != QuizKind.problemSolving)
+          kind,
     };
-    final kindList = (kinds.isEmpty ? {QuizKind.multipleChoice} : kinds).toList();
+    final kindList = (kinds.isEmpty ? {QuizKind.multipleChoice} : kinds)
+        .toList();
     final out = <QuizQuestion>[];
     final used = <String>{};
 
@@ -326,7 +706,7 @@ class LocalQuizGenerator {
         QuizKind.trueFalse => _trueFalse(source, sentences),
         QuizKind.shortAnswer => _shortAnswer(source),
         // Unreachable — filtered out of kindList above.
-        QuizKind.identification => null,
+        QuizKind.identification || QuizKind.problemSolving => null,
       };
       if (question != null && isExamStyleQuestion(question)) out.add(question);
     }
