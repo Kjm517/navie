@@ -329,12 +329,18 @@ export async function reserveArtSlot(
   }
 
   const key = `ai-meta/art-count/${day}.json`;
-  const released = await countReleases(env.BUCKET, day, uid);
-  const admitted = await adjustR2Count(env.BUCKET, key, uid, (count) => {
-    if (count.total - released.total >= limits.perDay) return 'app';
-    if ((count.users[uid] ?? 0) - released.mine >= limits.perUserPerDay) return 'user';
-    return 1;
-  });
+  let admitted: true | 'app' | 'user' | 'busy' = 'busy';
+  for (let check = 0; check < 2; check++) {
+    const released = await countReleases(env.BUCKET, day, uid);
+    admitted = await adjustR2Count(env.BUCKET, key, uid, (count) => {
+      if (count.total - released.total >= limits.perDay) return 'app';
+      if ((count.users[uid] ?? 0) - released.mine >= limits.perUserPerDay) return 'user';
+      return 1;
+    });
+    if (admitted === true || admitted === 'busy') break;
+    // A release marker may have landed after the first listing. Refresh once
+    // before reporting a limit so a just-freed slot can be used immediately.
+  }
   if (admitted !== true) return { admitted: false, reason: admitted };
   return {
     admitted: true,
