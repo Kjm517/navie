@@ -148,7 +148,7 @@ Future<List<QuizQuestion>> generateExamQuiz({
     for (final q in batch) {
       // The options are part of the key: "Which of the following is
       // correct?" can head two different questions.
-      final key = _dedupKey(q);
+      final key = _dedupKey(q, unorderedChoices: true);
       if (key.isEmpty || !seen.add(key)) continue;
       kept.add(q);
       byKind.putIfAbsent(q.kind, () => []).add(q);
@@ -353,9 +353,11 @@ List<QuizQuestion> parseDocumentQuizQuestions(String text) {
 }
 
 /// Identical stem and identical options, in order: the same question.
-String _dedupKey(QuizQuestion q) {
+String _dedupKey(QuizQuestion q, {bool unorderedChoices = false}) {
   String norm(String t) => t.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
-  return [norm(q.prompt), for (final c in q.choices) norm(c)].join('\u0000');
+  final choices = q.choices.map(norm).toList();
+  if (unorderedChoices) choices.sort();
+  return [norm(q.prompt), ...choices].join('\u0000');
 }
 
 final _optionLetter = RegExp(r'^\(?[A-Fa-f][.)]\s+');
@@ -991,7 +993,8 @@ bool answersMatch(String written, String accepted) {
   if (key != null) {
     final given = parseNumericAnswer(written);
     if (given == null) return false;
-    final tolerance = 1e-9 * max(1.0, key.value.abs());
+    final scale = max(key.value.abs(), given.value.abs());
+    final tolerance = scale == 0 ? 1e-12 : 1e-9 * scale;
     if ((given.value - key.value).abs() > tolerance) return false;
     return given.unit.isEmpty ||
         key.unit.isEmpty ||
