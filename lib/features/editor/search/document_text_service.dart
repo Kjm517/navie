@@ -380,7 +380,20 @@ class DocumentTextService {
       await _storeOutline(documentId, nativeEntries);
       return;
     }
-    if (doc.outline != null) return;
+    if (doc.outline != null) {
+      // A stored `[]` from an older build. Web has no native parser, so the
+      // retry above could not help there; PDFium's bookmark reader can, and
+      // it runs in its own worker. Bounded like the native retry: once per
+      // process, so a PDF that truly has no bookmarks is not rescanned on
+      // every visit.
+      if (kIsWeb) {
+        final bookmarks = await _outlineFromPdfium(assetId);
+        if (bookmarks != null && bookmarks.isNotEmpty) {
+          await _storeOutline(documentId, bookmarks);
+        }
+      }
+      return;
+    }
 
     // Web has no native parser, and Syncfusion below parses the whole file in
     // Dart on the UI thread -- minutes for a textbook, with the tab frozen.

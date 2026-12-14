@@ -156,7 +156,14 @@ class _FlashcardFlowState extends ConsumerState<FlashcardFlow> {
         _status = 'Writing cards…';
       });
 
-      final extracted = await service.pageTexts(widget.documentId);
+      // Formula cards need the text with its case: the search index is
+      // lower-cased, which turns "D = 2d" into "d = 2d" and "MW" into "mw".
+      final extracted = _problemSolving
+          ? await service.pageTextsWithCase(
+              widget.documentId,
+              pageIndices,
+            )
+          : await service.pageTexts(widget.documentId);
       final pages = <SourcePage>[
         // pageIndex is 0-based; a card citing "page 1" has to mean the first
         // page, not the second.

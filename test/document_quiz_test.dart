@@ -180,6 +180,46 @@ void main() {
       final total = pages.fold<int>(0, (n, p) => n + p.text.length);
       expect(total, lessThanOrEqualTo(20000));
       expect(pages.map((p) => p.pageIndex), contains(8));
+      // The budget kept the questions too, not just the key.
+      expect(pages.map((p) => p.pageIndex), contains(0));
+    });
+
+    test('a dropped empty option does not move the key onto its neighbour', () {
+      final q = documentQuestionFromJson({
+        'kind': 'multipleChoice',
+        'prompt': 'Which valve throttles flow?',
+        'choices': ['Gate valve', null, 'Globe valve', 'Ball valve'],
+        'acceptedAnswer': 'C',
+      });
+      expect(q!.choices[q.correctIndex], 'Globe valve');
+
+      final byIndex = documentQuestionFromJson({
+        'kind': 'multipleChoice',
+        'prompt': 'Which valve throttles flow?',
+        'choices': ['Gate valve', '', 'Globe valve', 'Ball valve'],
+        'correctIndex': 2,
+      });
+      expect(byIndex!.choices[byIndex.correctIndex], 'Globe valve');
+
+      // The keyed slot itself was empty: no answer, rather than the next one.
+      expect(
+        documentQuestionFromJson({
+          'kind': 'multipleChoice',
+          'prompt': 'Which valve throttles flow?',
+          'choices': ['Gate valve', null, 'Globe valve', 'Ball valve'],
+          'acceptedAnswer': 'B',
+        }),
+        isNull,
+      );
+    });
+
+    test('fractions are read as values before the unit', () {
+      expect(answersMatch('1/2 in', '0.5 in'), isTrue);
+      expect(answersMatch('1', '1/2 in'), isFalse);
+      expect(answersMatch('0.5', '1/2 in'), isTrue);
+      expect(answersMatch('1 1/2 in', '1.5 in'), isTrue);
+      expect(answersMatch('5 1/s', '5 1/s'), isTrue);
+      expect(parseNumericAnswer('1/2 in'), (value: 0.5, unit: 'in'));
     });
   });
 

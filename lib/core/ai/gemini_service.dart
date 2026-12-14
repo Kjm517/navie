@@ -382,11 +382,11 @@ The student is shown the page image with a marker drawn on it and types what the
 ''' : 'Do not emit identification.'}
 
 SOURCE QUOTE (this is what the student is shown)
-"sourceQuote" is ONE sentence copied CHARACTER FOR CHARACTER out of the page text above — the sentence that states the answer.
+"sourceQuote" is ONE sentence copied CHARACTER FOR CHARACTER out of the page text above — the sentence that states the answer. For a problemSolving item it is instead the formula line its solution uses, copied exactly, because the page states the formula and not the answer to new numbers.
 The app searches the real PDF for this sentence and draws a highlighter over it, so it has to match the source exactly.
 - Copy it. Do not paraphrase it, tidy its grammar, shorten it, or join two sentences.
 - Pick the sentence that TEACHES the answer, not one that merely mentions the term in a list or an aside.
-- If the answer came from a figure, a table, or a page you cannot quote exactly, use "" instead. An empty quote is fine; an invented one is not.
+- If the answer (or, for problemSolving, the formula) came from a figure, a table, or a page you cannot quote exactly, use "" instead. An empty quote is fine; an invented one is not.
 highlight x/y/w/h are 0–1 fractions of the page image covering the source passage or figure. Omit highlight only if you cannot see the page.
 
 $context
@@ -725,7 +725,7 @@ CALCULATION PROBLEMS
 - Solve each one yourself, step by step, before choosing an option. Check the arithmetic and the unit conversions twice.
 - The explanation is the worked solution described below. Write it for "ai" answers always, and for "document" answers too — the key says which option, the solution says why.
 - Keep the document's numbers exactly; these are the author's problems.
-- When the document gives the answer ("answerSource": "document"), the document's option is the answer, whatever your result. Keep its letter and its option; if your calculation disagrees, say so in one line of the explanation ("Worked result: 2.879 in; the key gives 2.95 in.") — never move the answer to another option.
+- When the document gives the answer ("answerSource": "document"), the document's answer stands, whatever your result. With options, keep its letter and its option — never move the answer to another option. Without options (a "shortAnswer" calculation), "acceptedAnswer" is the document's written value, exactly as printed with its unit. Either way, if your calculation disagrees, say so in one line of the explanation ("Worked result: 2.879 in; the key gives 2.95 in.").
 - Only when the document gives NO answer ("answerSource": "ai"): if your result does not exactly match any option, choose the closest one and say so in one line ("Closest option: 2.879 in; rounding of sin 10° explains the difference."), and if the options contain the same value twice, keep both as written and pick the first that matches.
 
 $kWorkedSolutionFormat

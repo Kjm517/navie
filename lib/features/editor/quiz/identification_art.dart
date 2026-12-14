@@ -117,6 +117,10 @@ SOURCE
 $source''';
 }
 
+/// Synonyms sent per part; the Worker ignores any past this
+/// (`MAX_SYNONYMS` in worker/src/ai/identification-art.ts).
+const int kMaxArtSynonyms = 6;
+
 /// Parses the plan, keeping only parts the page text actually names.
 ///
 /// A part the model added from general knowledge is exactly the hallucination
@@ -145,6 +149,8 @@ List<ArtConcept> parseArtPlan(String text, List<QuizSourcePage> pages) {
     if (pageRaw == null) {
       page = -1;
     } else if (pageRaw is num) {
+      // 1e999 decodes to infinity, and toInt() throws on it.
+      if (!pageRaw.isFinite) continue;
       page = pageRaw.toInt();
     } else if (pageRaw is String && int.tryParse(pageRaw.trim()) != null) {
       page = int.parse(pageRaw.trim());
@@ -169,16 +175,31 @@ List<ArtConcept> parseArtPlan(String text, List<QuizSourcePage> pages) {
     // Grounded against one page's excerpt — the one the draw will send. When
     // the model's page index names no selected page, the page that grounds
     // the most parts is used, so grounding and drawing still agree.
+    //
+    // The Worker reads only the first [kMaxArtSynonyms] synonyms, so the ones
+    // this page names go first: a part grounded here by its seventh synonym
+    // would otherwise be refused there.
     List<({String answer, List<String> synonyms})> grounded(String text) {
+      // Normalised once per page, not once per term.
+      final source = ' ${normalizeAnswer(text)} ';
+      bool named(String term) {
+        final needle = normalizeAnswer(term);
+        return needle.isNotEmpty && source.contains(' $needle ');
+      }
+
       final seen = <String>{};
       final kept = <({String answer, List<String> synonyms})>[];
       for (final c in candidates) {
-        if (!termInSource(c.answer, text) &&
-            !c.synonyms.any((s) => termInSource(s, text))) {
-          continue;
-        }
+        final onPage = [for (final s in c.synonyms) if (named(s)) s];
+        if (!named(c.answer) && onPage.isEmpty) continue;
         if (!seen.add(normalizeAnswer(c.answer))) continue;
-        kept.add(c);
+        kept.add((
+          answer: c.answer,
+          synonyms: [
+            ...onPage,
+            for (final s in c.synonyms) if (!onPage.contains(s)) s,
+          ].take(kMaxArtSynonyms).toList(),
+        ));
         if (kept.length >= kMaxMarkersPerItem) break;
       }
       return kept;

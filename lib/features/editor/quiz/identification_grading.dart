@@ -305,6 +305,10 @@ bool parseSemanticGrade(String text) {
 ///
 /// Held outside the widget so a per-question timer running out can still
 /// grade what was typed or tapped, like the written kinds do.
+/// How long a submitted answer waits for the model's verdict before its
+/// local grade stands. Used by Check itself and by the quiz timer.
+const Duration kPendingGradeWait = Duration(seconds: 8);
+
 class IdentificationDraft {
   /// Typed answers by target id (markers, written).
   final Map<String, String> written = {};

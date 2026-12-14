@@ -31,6 +31,7 @@ class GeneratedDiagram {
     this.reference,
     this.failedKey,
     this.failedIssues = const [],
+    this.refusal,
   });
 
   final ArtConcept concept;
@@ -48,6 +49,11 @@ class GeneratedDiagram {
 
   /// Why that attempt was rejected.
   final List<String> failedIssues;
+
+  /// The strict retry was refused (a 429 at the day's last slot, say). The
+  /// first attempt is still returned for the self-check, and the caller
+  /// reads this to decide whether to stop asking for more pictures.
+  final AiGatewayException? refusal;
 
   IdentificationItem? get item => questions.firstOrNull?.ident;
 
@@ -114,19 +120,30 @@ class IdentificationArtService {
     String? documentId,
   }) async {
     List<QuizQuestion> last = const [];
-    Map<String, dynamic>? lastReply;
+    // The last reply that stored a picture, kept apart from the latest reply:
+    // a strict retry that is refused, or that comes back without a picture,
+    // must not lose the first attempt the student could still look at.
+    Map<String, dynamic>? keyedReply;
+    AiGatewayException? refusal;
     for (final strict in [false, true]) {
-      final reply = await _client.identificationArt(
-        concept: concept.concept,
-        targets: [
-          for (final p in concept.parts)
-            {'answer': p.answer, 'synonyms': p.synonyms},
-        ],
-        sourceText: sourceText,
-        reference: referenceImage,
-        strict: strict,
-        documentId: documentId,
-      );
+      final Map<String, dynamic> reply;
+      try {
+        reply = await _client.identificationArt(
+          concept: concept.concept,
+          targets: [
+            for (final p in concept.parts)
+              {'answer': p.answer, 'synonyms': p.synonyms},
+          ],
+          sourceText: sourceText,
+          reference: referenceImage,
+          strict: strict,
+          documentId: documentId,
+        );
+      } on AiGatewayException catch (e) {
+        if (last.isEmpty && keyedReply == null) rethrow;
+        refusal = e;
+        break;
+      }
       final items = itemsFromArt(
         concept: concept,
         reply: reply,
@@ -135,7 +152,8 @@ class IdentificationArtService {
             ? const [0, 0, 1, 1]
             : [reference.box.x, reference.box.y, reference.box.w, reference.box.h],
       );
-      lastReply = reply;
+      final key = reply['key'];
+      if (key is String && key.isNotEmpty) keyedReply = reply;
       if (items.isNotEmpty) last = items;
       if (items.isNotEmpty &&
           items.first.ident!.status == IdentificationStatus.unverified) {
@@ -149,9 +167,12 @@ class IdentificationArtService {
     if (last.isEmpty) {
       // Drawn, but no part could be located in it. Still shown in the
       // self-check, with its reasons, so the student sees why it was dropped.
-      final key = lastReply?['key'];
-      if (key is! String || key.isEmpty) return null;
-      final issues = lastReply?['issues'];
+      final key = keyedReply?['key'];
+      if (key is! String || key.isEmpty) {
+        if (refusal != null) throw refusal;
+        return null;
+      }
+      final issues = keyedReply?['issues'];
       return GeneratedDiagram(
         concept: concept,
         questions: const [],
@@ -163,9 +184,15 @@ class IdentificationArtService {
               if (i is String) i,
           if (issues is! List || issues.isEmpty) 'No part could be located in the picture.',
         ],
+        refusal: refusal,
       );
     }
-    return GeneratedDiagram(concept: concept, questions: last, reference: reference);
+    return GeneratedDiagram(
+      concept: concept,
+      questions: last,
+      reference: reference,
+      refusal: refusal,
+    );
   }
 
   Future<Uint8List?> imageBytes(String key) async {
@@ -201,10 +228,16 @@ Future<AiGatewayImage?> renderFigureReference(
   NotePage page,
   QuizHighlight box,
 ) async {
-  final full = await backgrounds.loadThumbnail(
-    page,
-    targetWidth: (500 / box.w.clamp(0.1, 1.0)).clamp(500.0, 1600.0),
-  );
+  ui.Image? full;
+  try {
+    full = await backgrounds.loadThumbnail(
+      page,
+      targetWidth: (500 / box.w.clamp(0.1, 1.0)).clamp(500.0, 1600.0),
+    );
+  } catch (e) {
+    debugPrint('Reference page render failed: $e');
+    return null;
+  }
   if (full == null) return null;
   try {
     final src = ui.Rect.fromLTWH(
@@ -217,25 +250,35 @@ Future<AiGatewayImage?> renderFigureReference(
       final scale = side / (src.width > src.height ? src.width : src.height);
       final w = (src.width * scale).clamp(1, side).round();
       final h = (src.height * scale).clamp(1, side).round();
-      final recorder = ui.PictureRecorder();
-      final canvas = ui.Canvas(recorder);
-      canvas.drawImageRect(
-        full,
-        src,
-        ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
-        ui.Paint()..filterQuality = ui.FilterQuality.medium,
-      );
-      final picture = recorder.endRecording();
-      final image = await picture.toImage(w, h);
-      final data = await image.toByteData(format: ui.ImageByteFormat.png);
-      image.dispose();
-      picture.dispose();
-      if (data == null) return null;
-      if (data.lengthInBytes <= kMaxReferenceBytes) {
-        return AiGatewayImage(
-          bytes: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-          mimeType: 'image/png',
+      ui.Picture? picture;
+      ui.Image? image;
+      try {
+        final recorder = ui.PictureRecorder();
+        final canvas = ui.Canvas(recorder);
+        canvas.drawImageRect(
+          full,
+          src,
+          ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+          ui.Paint()..filterQuality = ui.FilterQuality.medium,
         );
+        picture = recorder.endRecording();
+        image = await picture.toImage(w, h);
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        if (data == null) return null;
+        if (data.lengthInBytes <= kMaxReferenceBytes) {
+          return AiGatewayImage(
+            bytes: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+            mimeType: 'image/png',
+          );
+        }
+      } catch (e) {
+        // A render or encode failure means no reference, not a failed quiz:
+        // the draw goes ahead text-only.
+        debugPrint('Reference figure render failed at ${side.round()} px: $e');
+        return null;
+      } finally {
+        image?.dispose();
+        picture?.dispose();
       }
     }
     return null;

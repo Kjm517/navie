@@ -204,7 +204,7 @@ export function validateArt(args: {
   // did not happen, not a clean picture.
   if (/^\s*yes\b/i.test(args.textAnswer)) {
     issues.push('The picture contains writing, which could give answers away.');
-  } else if (!/^\s*no\b/i.test(args.textAnswer)) {
+  } else if (!/^\s*no\s*[.!]?\s*$/i.test(args.textAnswer)) {
     issues.push('Whether the picture contains writing could not be checked.');
   }
   args.targets.forEach((target, i) => {
@@ -329,20 +329,56 @@ export async function reserveArtSlot(
   }
 
   const key = `ai-meta/art-count/${day}.json`;
+  const released = await countReleases(env.BUCKET, day, uid);
   const admitted = await adjustR2Count(env.BUCKET, key, uid, (count) => {
-    if (count.total >= limits.perDay) return 'app';
-    if ((count.users[uid] ?? 0) >= limits.perUserPerDay) return 'user';
+    if (count.total - released.total >= limits.perDay) return 'app';
+    if ((count.users[uid] ?? 0) - released.mine >= limits.perUserPerDay) return 'user';
     return 1;
   });
   if (admitted !== true) return { admitted: false, reason: admitted };
   return {
     admitted: true,
     admission: {
+      // A slot is given back by writing its own release marker rather than
+      // decrementing the counter: a fresh key cannot lose a compare-and-swap
+      // race, so a busy counter can no longer leave a slot taken for a
+      // picture that was never drawn. Each marker frees exactly one slot.
       release: async () => {
-        await adjustR2Count(env.BUCKET, key, uid, () => -1);
+        await env.BUCKET.put(
+          `${releasePrefix(day)}${encodeURIComponent(uid)}/${crypto.randomUUID()}`,
+          '1',
+        );
       },
     },
   };
+}
+
+function releasePrefix(day: string): string {
+  return `ai-meta/art-release/${day}/`;
+}
+
+/** Slots given back today, app-wide and by [uid]. */
+async function countReleases(
+  bucket: R2Bucket,
+  day: string,
+  uid: string,
+): Promise<{ total: number; mine: number }> {
+  const prefix = releasePrefix(day);
+  const mine = `${prefix}${encodeURIComponent(uid)}/`;
+  let total = 0;
+  let own = 0;
+  let cursor: string | undefined;
+  // Bounded: a day holds at most a few dozen draws, so a page or two.
+  for (let page = 0; page < 10; page++) {
+    const listed = await bucket.list({ prefix, cursor });
+    for (const o of listed.objects) {
+      total++;
+      if (o.key.startsWith(mine)) own++;
+    }
+    if (!listed.truncated) break;
+    cursor = listed.cursor;
+  }
+  return { total, mine: own };
 }
 
 const CAS_ATTEMPTS = 8;
@@ -604,15 +640,18 @@ export async function handleIdentificationArt(
       seed: typeof body.seed === 'number' ? body.seed : undefined,
     });
   } catch (e) {
-    // Nothing was drawn, so the slot goes back.
-    await slot.admission.release();
+    // Nothing was drawn, so the slot goes back. A failed release is logged,
+    // not allowed to replace the provider's error: a 429 must still reach
+    // the app as a 429, which is what stops it asking for more diagrams.
+    try {
+      await slot.admission.release();
+    } catch (releaseError) {
+      console.error('Diagram slot release failed', releaseError);
+    }
     const message = e instanceof Error ? e.message : String(e);
     return json({ error: message }, e instanceof AiQuotaError ? 429 : 502);
   }
 
-  const neurons =
-    imageNeurons(model, ART_SIZE, ART_SIZE, !!reference) +
-    (locator.neurons || (targets.length + 1) * LOCATOR_NEURONS_PER_CALL);
   // Recorded as soon as the picture exists: validation or storage failing
   // below does not un-spend it.
   if (env.AI_USAGE) {
@@ -650,6 +689,12 @@ export async function handleIdentificationArt(
       throw e;
     }
   }
+
+  // Read after validation: the locator counts the calls it actually made,
+  // so a quota stop part-way reports those, not a full set.
+  const neurons =
+    imageNeurons(model, ART_SIZE, ART_SIZE, !!reference) +
+    (locator.neurons || (targets.length + 1) * LOCATOR_NEURONS_PER_CALL);
 
   const hash = await hashImage(base64FromBytes(picture.bytes));
   const ext = picture.mimeType === 'image/jpeg' ? 'jpg' : picture.mimeType === 'image/webp' ? 'webp' : 'png';

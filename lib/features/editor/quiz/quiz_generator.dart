@@ -146,7 +146,9 @@ Future<List<QuizQuestion>> generateExamQuiz({
       'usable ${batch.length}',
     );
     for (final q in batch) {
-      final key = q.prompt.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
+      // The options are part of the key: "Which of the following is
+      // correct?" can head two different questions.
+      final key = _dedupKey(q);
       if (key.isEmpty || !seen.add(key)) continue;
       kept.add(q);
       byKind.putIfAbsent(q.kind, () => []).add(q);
@@ -224,7 +226,9 @@ Future<List<QuizQuestion>> extractDocumentQuiz({
     for (final q in batch.questions) {
       // Review handouts repeat items word for word (the pipe refresher asks
       // about check valves twice); one copy is enough.
-      final key = q.prompt.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
+      // The options are part of the key: "Which of the following is
+      // correct?" can head two different questions.
+      final key = _dedupKey(q);
       if (!seen.add(key)) continue;
       kept.add(q);
       added++;
@@ -348,6 +352,12 @@ List<QuizQuestion> parseDocumentQuizQuestions(String text) {
   return out;
 }
 
+/// Identical stem and identical options, in order: the same question.
+String _dedupKey(QuizQuestion q) {
+  String norm(String t) => t.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
+  return [norm(q.prompt), for (final c in q.choices) norm(c)].join('\u0000');
+}
+
 final _optionLetter = RegExp(r'^\(?[A-Fa-f][.)]\s+');
 final _itemNumber = RegExp(r'^\d{1,3}\s*[.)]\s+');
 
@@ -366,12 +376,21 @@ QuizQuestion? documentQuestionFromJson(Map<String, dynamic> json) {
   if (prompt.isEmpty) return null;
 
   final choicesRaw = json['choices'];
-  var choices = [
-    if (choicesRaw is List)
-      for (final c in choicesRaw)
-        if (c is String || c is num)
-          if (c.toString().trim() case final text when text.isNotEmpty) text,
-  ];
+  // Where each kept option sat in the model's list. The key ("C", or
+  // correctIndex) names a slot in that list, so dropping an empty or null
+  // option must not shift which option the key points at.
+  final slots = <int>[];
+  var choices = <String>[];
+  if (choicesRaw is List) {
+    for (var i = 0; i < choicesRaw.length; i++) {
+      final c = choicesRaw[i];
+      if (c is! String && c is! num) continue;
+      final text = c.toString().trim();
+      if (text.isEmpty) continue;
+      slots.add(i);
+      choices.add(text);
+    }
+  }
   // Strip "A." / "b)" only when every option carries one: an option that
   // merely begins with a capital and a full stop ("A. niger") is left alone.
   if (choices.isNotEmpty && choices.every(_optionLetter.hasMatch)) {
@@ -388,7 +407,9 @@ QuizQuestion? documentQuestionFromJson(Map<String, dynamic> json) {
 
   var accepted = (json['acceptedAnswer'] ?? '').toString().trim();
   final correctRaw = json['correctIndex'];
-  var correct = correctRaw is num ? correctRaw.toInt() : -1;
+  final rawCorrect =
+      correctRaw is num && correctRaw.isFinite ? correctRaw.toInt() : -1;
+  var correct = rawCorrect;
 
   if (kind == QuizKind.trueFalse) {
     final a = accepted.toLowerCase();
@@ -420,7 +441,11 @@ QuizQuestion? documentQuestionFromJson(Map<String, dynamic> json) {
         // towards 0 when they are unsure, but rarely copy the wrong option.
         correct = byText;
       } else if (RegExp(r'^[A-Fa-f]$').hasMatch(accepted)) {
-        correct = accepted.toUpperCase().codeUnitAt(0) - 65;
+        // A slot that was dropped stays unanswerable (-1), rather than
+        // sliding onto whichever option moved into its place.
+        correct = slots.indexOf(accepted.toUpperCase().codeUnitAt(0) - 65);
+      } else {
+        correct = slots.indexOf(rawCorrect);
       }
       if (correct < 0 || correct >= choices.length) return null;
       accepted = choices[correct];
@@ -979,7 +1004,11 @@ bool answersMatch(String written, String accepted) {
 }
 
 final _numericAnswer = RegExp(
-  r'^\s*([-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*(.*?)\s*\.?\s*$',
+  r'^\s*([-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?(?:[eE][-+]?\d+)?)'
+  // A fraction ("1/2") or a mixed number ("1 1/2"), read before the unit so
+  // "/2 in" is never taken for one.
+  r'(?:\s+(\d+)\s*/\s*(\d+)|\s*/\s*(\d+(?:\.\d+)?))?'
+  r'\s*(.*?)\s*\.?\s*$',
 );
 
 /// A number with an optional unit after it ("0.50 in", "-5 °C", "1,200 N").
@@ -989,9 +1018,19 @@ final _numericAnswer = RegExp(
   if (m == null) return null;
   final number = m.group(1)!.replaceAll('−', '-').replaceAll(',', '');
   if (!RegExp(r'\d').hasMatch(number)) return null;
-  final value = double.tryParse(number);
+  var value = double.tryParse(number);
   if (value == null) return null;
-  final unit = m.group(2)!.trim().replaceAll(RegExp(r'\s+'), ' ');
+  if (m.group(4) case final denominator?) {
+    final d = double.parse(denominator);
+    if (d == 0) return null;
+    value /= d;
+  } else if (m.group(2) != null) {
+    final d = double.parse(m.group(3)!);
+    if (d == 0) return null;
+    final part = double.parse(m.group(2)!) / d;
+    value += value.isNegative || number.startsWith('-') ? -part : part;
+  }
+  final unit = m.group(5)!.trim().replaceAll(RegExp(r'\s+'), ' ');
   // "5 is the number of..." is a sentence, not a unit.
   if (unit.split(' ').length > 3) return null;
   return (value: value, unit: unit);

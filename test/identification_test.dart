@@ -626,6 +626,27 @@ void main() {
       expect(plan.map((c) => c.concept), ['an animal cell']);
     });
 
+    test('an infinite page index is skipped, not the whole plan', () {
+      final plan = parseArtPlan(
+        '[{"concept":"a thing","pageIndex":1e999,"parts":[{"answer":"Nucleus"},{"answer":"Mitochondria"}]},'
+        '{"concept":"an animal cell","pageIndex":2,"parts":[{"answer":"Nucleus"},{"answer":"Mitochondria"}]}]',
+        pages,
+      );
+      expect(plan.map((c) => c.concept), ['an animal cell']);
+    });
+
+    test('a synonym the page names is moved within the six the Worker reads', () {
+      final plan = parseArtPlan(
+        '[{"concept":"an animal cell","pageIndex":2,"parts":['
+        '{"answer":"Nucleus"},'
+        '{"answer":"Dictyosome","synonyms":["a1","a2","a3","a4","a5","a6","Golgi apparatus"]}]}]',
+        pages,
+      );
+      final part = plan.single.parts.last;
+      expect(part.synonyms, hasLength(kMaxArtSynonyms));
+      expect(part.synonyms.first, 'Golgi apparatus');
+    });
+
     test('grounding uses the excerpt the draw will send', () {
       final long = QuizSourcePage(
         pageIndex: 5,

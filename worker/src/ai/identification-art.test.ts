@@ -21,6 +21,8 @@ import {
   type VisionLocator,
 } from './image';
 import type { GatewayEnv } from './gateway';
+import { AiQuotaError } from './provider';
+import { markUserDeleted } from '../admin-data';
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
 
@@ -61,6 +63,12 @@ function fakeBucket() {
       store.delete(key);
       etags.delete(key);
     },
+    list: async (options?: { prefix?: string }) => ({
+      objects: [...store.keys()]
+        .filter((k) => k.startsWith(options?.prefix ?? ''))
+        .map((key) => ({ key })),
+      truncated: false,
+    }),
   } as unknown as R2Bucket;
   return { store, bucket };
 }
@@ -225,9 +233,15 @@ describe('validateArt', () => {
   });
 
   it('treats an empty or hedged writing check as a failed check', () => {
-    for (const textAnswer of ['', 'I cannot tell.', 'maybe']) {
+    for (const textAnswer of ['', 'I cannot tell.', 'maybe', 'No idea.', 'no, but maybe']) {
       const v = validateArt({ targets: [{ answer: 'nucleus' }], boxes: [[a]], textAnswer });
       expect(v.issues.join(' ')).toMatch(/could not be checked/);
+    }
+  });
+
+  it('passes a plain "no", with or without punctuation', () => {
+    for (const textAnswer of ['no', 'No.', ' NO! ']) {
+      expect(validateArt({ targets: [{ answer: 'nucleus' }], boxes: [[a]], textAnswer }).issues).toEqual([]);
     }
   });
 
@@ -415,19 +429,9 @@ describe('handleIdentificationArt', () => {
 
   it('refuses a deleted account before drawing anything', async () => {
     const { bucket, store } = fakeBucket();
+    await markUserDeleted(bucket, 'user-1');
     const images = new FakeImages();
-    const keys: string[] = [];
-    const tombstoned = {
-      ...bucket,
-      head: async (key: string) => {
-        keys.push(key);
-        return key.includes('user-1') ? {} : null;
-      },
-      get: bucket.get,
-      put: bucket.put,
-      delete: bucket.delete,
-    } as unknown as R2Bucket;
-    const res = await handleIdentificationArt(request(body), env(tombstoned), deps(images, new FakeLocator(boxes)));
+    const res = await handleIdentificationArt(request(body), env(bucket), deps(images, new FakeLocator(boxes)));
     expect(res.status).toBe(410);
     expect(images.calls).toEqual([]);
     expect([...store.keys()].some((k) => k.startsWith('users/'))).toBe(false);
@@ -447,7 +451,7 @@ describe('handleIdentificationArt', () => {
   });
 
   it('gives the slot back when nothing was drawn', async () => {
-    const { bucket } = fakeBucket();
+    const { bucket, store } = fakeBucket();
     const e = env(bucket, { MAX_IMAGE_GENERATIONS_PER_USER: '1' });
     const failing: ImageProvider = {
       name: 'workers-ai',
@@ -456,9 +460,34 @@ describe('handleIdentificationArt', () => {
       },
     };
     expect((await handleIdentificationArt(request(body), e, deps(failing, new FakeLocator(boxes)))).status).toBe(502);
+    // Given back even though the counter itself was never rewritten.
+    expect([...store.keys()].some((k) => k.startsWith('ai-meta/art-release/'))).toBe(true);
     expect(
       (await handleIdentificationArt(request(body), e, deps(new FakeImages(), new FakeLocator(boxes)))).status,
     ).toBe(200);
+  });
+
+  it('keeps a quota refusal a 429 even if giving the slot back fails', async () => {
+    const { bucket } = fakeBucket();
+    const broken = {
+      ...bucket,
+      head: bucket.head,
+      get: bucket.get,
+      list: bucket.list,
+      delete: bucket.delete,
+      put: async (key: string, ...rest: unknown[]) => {
+        if (key.startsWith('ai-meta/art-release/')) throw new Error('R2 down');
+        return (bucket.put as (...a: unknown[]) => unknown)(key, ...rest);
+      },
+    } as unknown as R2Bucket;
+    const quota: ImageProvider = {
+      name: 'workers-ai',
+      generate: async () => {
+        throw new AiQuotaError('daily allowance used');
+      },
+    };
+    const res = await handleIdentificationArt(request(body), env(broken), deps(quota, new FakeLocator(boxes)));
+    expect(res.status).toBe(429);
   });
 
   it('labels its ledger rows with their own operation', () => {

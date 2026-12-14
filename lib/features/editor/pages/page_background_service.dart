@@ -386,9 +386,21 @@ class PageBackgroundService {
     }
     if (image != null) {
       if (image.width * image.height > _maxCachedThumbPixels) return image;
+      // Two callers that missed the cache together both reach here, each
+      // with its own handle on the shared render. The first one cached is
+      // kept and this one released, so every cached handle stays reachable
+      // by eviction.
+      final cached = _thumbs[key];
+      if (cached != null) {
+        image.dispose();
+        _touch(_thumbs, key);
+        return cached.clone();
+      }
       _thumbs[key] = image;
+      // Cloned first: trimming may evict (and dispose) this very entry.
+      final mine = image.clone();
       _trimThumbs();
-      return image.clone();
+      return mine;
     }
     return null;
   }

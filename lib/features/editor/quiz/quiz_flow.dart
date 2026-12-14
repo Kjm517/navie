@@ -132,6 +132,11 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
   /// The pages this quiz was written from — where the answers actually live.
   Set<int> _sourcePages = const {};
   String? _draftId;
+
+  /// Bumped whenever a new attempt starts or one is closed. Work that awaits
+  /// (a grading verdict, the save) checks it so a result from an earlier
+  /// attempt cannot land on a later one that also starts at question 0.
+  int _attempt = 0;
   DateTime? _startedAt;
   var _savedAttempt = false;
   var _launchingQueued = false;
@@ -245,10 +250,13 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       },
     );
     if (!mounted) return;
-    // A document quiz reads the worksheet's own numbers and units, so it
-    // needs the text with its case ("5 MW" is not "5 mW"); the search index
-    // is lower-cased.
-    final pageTexts = _config.origin == QuizOrigin.document
+    // A document quiz reads the worksheet's own numbers and units, and so
+    // does a generated calculation, so both need the text with its case
+    // ("5 MW" is not "5 mW"); the search index is lower-cased. Pages the
+    // image sampler skips reach the prompt only as this text.
+    final needsCase = _config.origin == QuizOrigin.document ||
+        _config.kinds.contains(QuizKind.problemSolving);
+    final pageTexts = needsCase
         ? await service.pageTextsWithCase(widget.documentId, pagesToExtract)
         : await service.pageTexts(widget.documentId);
     if (!mounted) return;
@@ -607,14 +615,12 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
           documentId: widget.documentId,
         );
         if (drawn != null) diagrams.add(drawn);
+        // The first picture came back but its retry was refused: keep the
+        // picture, and still stop if the refusal applies to every request.
+        final refusal = drawn?.refusal;
+        if (refusal != null && _refusesEveryDraw(refusal)) break;
       } on AiGatewayException catch (e) {
-        debugPrint('Diagram request refused: ${e.message}');
-        // Switched off, signed out, over today's cap, or the account is
-        // gone: the next one would be refused too. Anything else (a part
-        // the Worker found unsupported, a bad reference) is about this
-        // concept only, so the next is still tried.
-        const requestWide = {401, 403, 410, 429, 503};
-        if (e.status == null || requestWide.contains(e.status)) break;
+        if (_refusesEveryDraw(e)) break;
       } catch (e) {
         debugPrint('Diagram request failed: $e');
       }
@@ -630,6 +636,16 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
         for (final q in withReview(d.questions, accepted: true))
           if (q.ident?.publishable ?? false) q,
     ].take(need).toList();
+  }
+
+  /// Switched off, signed out, over today's cap, or the account is gone: the
+  /// next picture would be refused too. Anything else (a part the Worker
+  /// found unsupported, a bad reference) is about one concept only, so the
+  /// next is still tried.
+  bool _refusesEveryDraw(AiGatewayException e) {
+    debugPrint('Diagram request refused: ${e.message}');
+    const requestWide = {401, 403, 410, 429, 503};
+    return e.status == null || requestWide.contains(e.status);
   }
 
   /// Why an identification quiz produced nothing, when the model is also out.
@@ -686,6 +702,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     ref.read(entitlementServiceProvider).refresh();
     if (!mounted) return;
     setState(() {
+      _attempt++;
       _questions = marked;
       _familyId = familyId;
       _draftId = draftId;
@@ -1042,8 +1059,14 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       // wait (bounded) for its verdict rather than replacing it.
       if (_identDraft.pending != null) {
         final index = _index;
+        final attempt = _attempt;
         unawaited(_settlePendingIdent().then((answer) {
-          if (answer != null && mounted && _index == index) _answerIdent(answer);
+          if (answer != null &&
+              mounted &&
+              _attempt == attempt &&
+              _index == index) {
+            _answerIdent(answer);
+          }
         }));
         return;
       }
@@ -1091,7 +1114,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
   }
 
   /// How long a timer waits for a submitted identification answer's grading.
-  static const _pendingGradeWait = Duration(seconds: 8);
+  static const _pendingGradeWait = kPendingGradeWait;
 
   /// The verdict of a submitted identification answer, or its local grade
   /// if grading does not finish within [_pendingGradeWait]. Null when
@@ -1109,53 +1132,66 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
 
   Future<void> _finishQuiz() async {
     _timer?.cancel();
+    final attempt = _attempt;
     if (!_savedAttempt && _questions.isNotEmpty) {
       _savedAttempt = true;
-      // From here answers are frozen (see [_answerIdent]). A submitted
-      // identification answer still being graded is settled first, so the
-      // saved attempt and the results screen score the same answers.
-      if (_index < _questions.length &&
-          !_answers.containsKey(_index) &&
-          _questions[_index].ident != null) {
-        final answer = await _settlePendingIdent();
-        if (answer != null) _answers[_index] = answer;
-      }
+      // The attempt is captured before anything is awaited: closing to
+      // history during the wait clears these fields, and the record must
+      // still be completed with the questions it was taken on.
+      final questions = _questions;
+      final answers = Map.of(_answers);
+      final index = _index;
+      final draftId = _draftId;
+      final familyId = _familyId.isEmpty
+          ? ref.read(uuidProvider).v4()
+          : _familyId;
+      final title = _quizTitle();
+      final sourceLabel = _config.source.label(
+        outline: _outlineTree,
+        pageCount: widget.pageCount,
+      );
       final elapsed = _startedAt == null
           ? Duration.zero
           : DateTime.now().difference(_startedAt!);
+      // From here answers are frozen (see [_answerIdent]). A submitted
+      // identification answer still being graded is settled first, so the
+      // saved attempt and the results screen score the same answers.
+      if (index < questions.length &&
+          !answers.containsKey(index) &&
+          questions[index].ident != null) {
+        final answer = await _settlePendingIdent();
+        if (answer != null) {
+          answers[index] = answer;
+          if (_attempt == attempt) _answers[index] = answer;
+        }
+      }
       try {
         final repo = ref.read(quizHistoryRepositoryProvider);
-        final familyId = _familyId.isEmpty
-            ? ref.read(uuidProvider).v4()
-            : _familyId;
-        final draftId = _draftId;
         if (draftId != null) {
           await repo.completeAttempt(
             id: draftId,
-            questions: _questions,
-            answers: _answers,
+            questions: questions,
+            answers: answers,
             duration: elapsed,
           );
         } else {
           await repo.saveAttempt(
             documentId: widget.documentId,
             familyId: familyId,
-            title: _quizTitle(),
-            sourceLabel: _config.source.label(
-              outline: _outlineTree,
-              pageCount: widget.pageCount,
-            ),
-            questions: _questions,
-            answers: _answers,
+            title: title,
+            sourceLabel: sourceLabel,
+            questions: questions,
+            answers: answers,
             duration: elapsed,
           );
         }
-        _draftId = null;
+        if (_attempt == attempt) _draftId = null;
       } catch (e) {
         debugPrint('Quiz history save failed: $e');
       }
     }
-    if (!mounted) return;
+    // Closed, or replaced by another attempt, while this one was saving.
+    if (!mounted || _attempt != attempt) return;
     setState(() => _phase = _Phase.results);
   }
 
@@ -1207,6 +1243,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     String? draftId,
   }) {
     setState(() {
+      _attempt++;
       _questions = reshuffleQuiz(questions);
       _familyId = familyId;
       _fromHistory = fromHistory;
@@ -1227,6 +1264,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     if (_fromHistory && (_phase == _Phase.taking || _phase == _Phase.results)) {
       _timer?.cancel();
       setState(() {
+        _attempt++;
         _fromHistory = false;
         _phase = _Phase.setup;
         _questions = const [];

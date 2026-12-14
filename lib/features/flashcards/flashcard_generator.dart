@@ -298,10 +298,12 @@ List<DraftCard> parseFlashcards(String raw) {
 final _documentQuestion = RegExp(
   r'\b(chapter|unit|appendix|module|lesson)\s+[0-9ivxlc]+\b'
   r'|\bpage\s+\d+'
-  // "Which unit" alone is a measurement question ("Which unit is used to
-  // measure force?"); only with document-structure context is it layout.
-  r'|\bwhich\s+(chapter|module|lesson|appendix)\b'
-  r'|\bwhich\s+unit\s+(covers|discusses|describes|explains|introduces|deals|of\s+(the|this)\s+(book|course|textbook))\b'
+  // "Which unit" and "which module" alone are subject questions ("Which
+  // unit is used to measure force?", "Which module provides regular
+  // expressions in Python?"); only with document-structure context are they
+  // about the layout.
+  r'|\bwhich\s+(chapter|lesson|appendix)\b'
+  r'|\bwhich\s+(unit|module)\s+(covers|discusses|describes|explains|introduces|deals|of\s+(the|this)\s+(book|course|textbook))\b'
   r'|\bwhich\s+section\s+(covers|discusses|describes|explains)\b'
   r'|\btitle\s+of\s+(the\s+|this\s+)?(chapter|section|unit|book|module|lesson)\b'
   r'|\btable\s+of\s+contents\b'

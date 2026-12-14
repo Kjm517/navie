@@ -103,6 +103,11 @@ void main() {
       expect(asksAboutDocument('Which part of the cell makes ATP?'), isFalse);
       expect(asksAboutDocument('Which unit is used to measure force?'), isFalse);
       expect(asksAboutDocument('Which unit covers enzyme kinetics?'), isTrue);
+      expect(
+        asksAboutDocument('Which module provides regular-expression support in Python?'),
+        isFalse,
+      );
+      expect(asksAboutDocument('Which module covers enzyme kinetics?'), isTrue);
       expect(asksAboutDocument('Which chapter covers enzymes?'), isTrue);
     });
 

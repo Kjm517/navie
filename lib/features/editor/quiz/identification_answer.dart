@@ -42,6 +42,13 @@ class _IdentificationAnswerPanelState
   final _controllers = <String, TextEditingController>{};
   bool _grading = false;
 
+  /// Whether the figure loaded; null while it is loading. A hotspot answer
+  /// is taps on the figure, so without it the student needs another way on.
+  bool? _figureLoaded;
+
+  /// Bumped by Retry to rebuild the figure, which loads it again.
+  int _figureAttempt = 0;
+
   IdentificationItem get _item => widget.question.ident!;
 
   TextEditingController _controller(String id) => _controllers.putIfAbsent(
@@ -58,6 +65,7 @@ class _IdentificationAnswerPanelState
         c.dispose();
       }
       _controllers.clear();
+      _figureLoaded = null;
     }
   }
 
@@ -77,9 +85,18 @@ class _IdentificationAnswerPanelState
     // What was submitted, frozen: edits made while the model is grading must
     // not change the answer being graded.
     final written = Map<String, String>.of(widget.draft.written);
+    final local = answerFromParts(graded.parts);
     final submission = _settle(item, graded, written);
-    widget.draft.submit(answerFromParts(graded.parts), submission);
-    final answer = await submission;
+    widget.draft.submit(local, submission);
+    // Bounded even with the quiz timer off: a grading call that never
+    // returns must not leave Check on "Checking…" for good. A verdict
+    // arriving within the deadline still counts.
+    QuizAnswer answer;
+    try {
+      answer = await submission.timeout(kPendingGradeWait, onTimeout: () => local);
+    } catch (_) {
+      answer = local;
+    }
     if (!mounted) return;
     setState(() => _grading = false);
     widget.onAnswered(answer);
@@ -115,6 +132,14 @@ class _IdentificationAnswerPanelState
     return answerFromParts(parts);
   }
 
+  /// Records a hotspot question whose figure would not load as unanswered,
+  /// so an untimed quiz can still move on.
+  void _skip() {
+    if (widget.revealed || _grading) return;
+    widget.draft.taps.clear();
+    widget.onAnswered(answerFromParts(gradeDraft(_item, widget.draft).parts));
+  }
+
   QuizPartAnswer? _part(String id) {
     for (final p in widget.answer?.parts ?? const <QuizPartAnswer>[]) {
       if (p.targetId == id) return p;
@@ -142,12 +167,16 @@ class _IdentificationAnswerPanelState
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         IdentificationView(
+          key: ValueKey(_figureAttempt),
           documentId: widget.documentId,
           item: item,
           revealed: widget.revealed,
           height: widget.tablet ? 360 : 260,
           taps: taps,
           onAspect: (a) => widget.draft.aspect = a,
+          onLoaded: (ok) {
+            if (mounted && _figureLoaded != ok) setState(() => _figureLoaded = ok);
+          },
           onTap: hotspot && !widget.revealed
               ? (x, y) => setState(() {
                   if (widget.draft.taps.length >= asked.length) {
@@ -158,6 +187,28 @@ class _IdentificationAnswerPanelState
               : null,
         ),
         const SizedBox(height: 14),
+        if (hotspot && !widget.revealed && _figureLoaded == false)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'The figure could not be loaded, so there is nothing to tap.',
+                    style: TextStyle(color: t.textSecondary),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => setState(() {
+                    _figureLoaded = null;
+                    _figureAttempt++;
+                  }),
+                  child: const Text('Retry'),
+                ),
+                TextButton(onPressed: _skip, child: const Text('Skip')),
+              ],
+            ),
+          ),
         if (hotspot) ...[
           for (var i = 0; i < asked.length; i++)
             Padding(

@@ -648,18 +648,19 @@ export async function handleAdmin(
       );
     }
     const stillBootstrap = parseAdminUids(env.ADMIN_UIDS).has(uid);
-    if (!removedFromDb && !removedFromR2) {
-      if (stillBootstrap) {
-        return json(
-          {
-            error:
-              'This uid is only in ADMIN_UIDS (worker env). Remove it from wrangler secrets, not here.',
-          },
-          400,
-        );
-      }
-      return json({ error: 'Member not found.' }, 404);
+    const alreadyAbsent = !removedFromDb && !removedFromR2;
+    if (alreadyAbsent && stillBootstrap) {
+      return json(
+        {
+          error:
+            'This uid is only in ADMIN_UIDS (worker env). Remove it from wrangler secrets, not here.',
+        },
+        400,
+      );
     }
+    // No stored grant left is not the end of it: a retry after a failed
+    // confirmation below lands here, with the grants already gone, and must
+    // still reach the effective-role check rather than stop at "not found".
     if (removedFromDb) {
       await appendAudit(env.BUCKET, {
         actorUid: actor.uid,
@@ -715,7 +716,7 @@ export async function handleAdmin(
         409,
       );
     }
-    return json({ ok: true });
+    return json(alreadyAbsent ? { ok: true, alreadyRemoved: true } : { ok: true });
   }
 
   // ---- Audit log --------------------------------------------------

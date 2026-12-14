@@ -615,9 +615,17 @@ List<QuizQuestion> identificationItemsFromLabels(
     crop: [crop.x, crop.y, crop.w, crop.h],
     covers: [for (final l in labels) _intoCrop(crop, l.box)],
   );
+  // Older clients number erase boxes 1, 2, 3… in list order, so the kept
+  // labels come first, in target order: box n is then marker n, as the
+  // prompt says. Labels dropped for overlapping still get covered, after
+  // them, with numbers no question uses.
   final legacyFigure = QuizFigure(
     region: crop,
-    erase: [for (final l in labels) l.box],
+    erase: [
+      for (final l in kept) l.box,
+      for (final l in labels)
+        if (!kept.contains(l)) l.box,
+    ],
     targetIndex: 0,
   );
 
@@ -653,7 +661,7 @@ List<QuizQuestion> identificationItemsFromLabels(
           : QuizFigure(
               region: legacyFigure.region,
               erase: legacyFigure.erase,
-              targetIndex: labels.indexOf(kept[legacyIndex]),
+              targetIndex: legacyIndex,
             ),
       ident: IdentificationItem(
         mode: mode,
