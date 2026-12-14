@@ -88,7 +88,7 @@ class FigureHarvest {
 
   /// Every illustration found, labelled or not. A picture with no usable
   /// labels is still the best reference for drawing a label-free version.
-  final List<({int pageIndex, QuizHighlight box})> figures;
+  final List<FigureRef> figures;
 
   final List<QuizQuestion> questions;
   final int pagesRead;
@@ -150,7 +150,7 @@ class QuizSourceLocator {
     if (pages.isEmpty) return const FigureHarvest.empty();
     final reader = _acquireReader();
     final out = <QuizQuestion>[];
-    final figures = <({int pageIndex, QuizHighlight box})>[];
+    final figures = <FigureRef>[];
     var pagesWithText = 0;
     var pagesWithFigure = 0;
     try {
@@ -171,21 +171,33 @@ class QuizSourceLocator {
         pagesWithFigure++;
         final merged = mergeStackedLabelLines(lines);
 
-        for (final region in regions) {
+        // Each line has one owner: the nearest picture it reaches, the
+        // earlier one on an exact tie. Without the tie-break a label centred
+        // between two panels belonged to both, and one asked about a word
+        // pointing into the other.
+        int? ownerOf(PdfTextLine line) {
+          int? best;
+          var bestDistance = double.infinity;
+          for (var k = 0; k < regions.length; k++) {
+            if (!_reaches(regions[k].box, line)) continue;
+            final d = _distance(regions[k].box, line);
+            if (d < bestDistance) {
+              best = k;
+              bestDistance = d;
+            }
+          }
+          return best;
+        }
+
+        for (var r = 0; r < regions.length; r++) {
+          final region = regions[r];
           if (out.length >= maxQuestions) break;
           // Only the lines inside the picture. The slide's title and bullets
           // sit outside it, so they cannot become answers.
           // A label within reach of two pictures (stacked panels A and B)
           // belongs to the nearer one only; otherwise panel B asks about a
           // word that points into panel A.
-          bool belongs(PdfTextLine line) =>
-              _reaches(region.box, line) &&
-              !regions.any(
-                (other) =>
-                    !identical(other, region) &&
-                    _reaches(other.box, line) &&
-                    _distance(other.box, line) < _distance(region.box, line),
-              );
+          bool belongs(PdfTextLine line) => ownerOf(line) == r;
           // For the text-panel test, only what lies wholly on the picture:
           // body text beside it must not count against it.
           final inside = [
@@ -204,7 +216,14 @@ class QuizSourceLocator {
             debugPrint('Figure scan: page ${page.pageIndex} region is a text panel');
             continue;
           }
-          figures.add((pageIndex: page.pageIndex, box: region.box));
+          figures.add((
+            pageIndex: page.pageIndex,
+            box: region.box,
+            labels: [
+              for (final l in labelLines)
+                QuizHighlight(x: l.x, y: l.y, w: l.w, h: l.h),
+            ],
+          ));
           final labels = harvestFigureLabels(
             labelLines,
             assumeFigure: true,
@@ -335,7 +354,16 @@ class QuizSourceLocator {
     final fallback = candidatePages.isEmpty ? 0 : candidatePages.first;
     // A found answer belongs to the answer, wherever the tap came from. A
     // failure only holds for the pages it actually looked at.
-    final foundKey = '$documentId|${target.answer}';
+    // A prompt is not unique to one place: two worksheets cut from the same
+    // PDF can each ask "What is the value of x?". When the prompt is what is
+    // searched for (a true/false claim, a calculation, a lifted question), a
+    // found match is keyed by where it was looked for too, so one quiz never
+    // reuses the other's page and highlight.
+    final promptBased =
+        target.prompt.isNotEmpty && target.answer == target.prompt;
+    final foundKey = promptBased
+        ? '$documentId|${target.answer}|${target.sourcePageIndex}|${candidatePages.join(',')}'
+        : '$documentId|${target.answer}';
     final missKey = '$foundKey|${candidatePages.join(',')}|${sourcePages.length}';
     final cached = _cache[foundKey] ?? _cache[missKey];
     if (cached != null) return cached;

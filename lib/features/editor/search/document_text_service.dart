@@ -143,82 +143,138 @@ class DocumentTextService {
         return;
       }
 
-      final path = await _assets.localPathOf(assetId);
-      if (NativePdfText.isSupported && path != null) {
-        final session = await NativePdfText.open(path);
-        if (session != null) {
-          try {
-            await _extractPages(
-              pages,
-              onProgress: onProgress,
-              read: session.extractPage,
-            );
-            return;
-          } finally {
-            await session.close();
-          }
-        }
-      }
-
-      // Syncfusion only accepts a whole document in memory, and parsing it
-      // costs several times the file on top. Past a certain size that is more
-      // than the platform allows, and the process is killed with no error —
-      // so a very large PDF stays unindexed rather than taking the app down.
-      final size = await _assets.sizeOf(assetId);
-      if (size != null && size > maxOpenableAssetBytes) {
-        debugPrint(
-          'Skipping in-memory text extraction for $documentId: '
-          '${(size / 1e6).round()} MB exceeds the Dart heap limit',
-        );
-        return;
-      }
-
-      final bytes = await _assets.getBytes(assetId);
-      if (bytes == null) return;
-
-      // pdfrx (PDFium) works on web and is cheaper than Syncfusion for search.
-      try {
-        final copy = Uint8List.fromList(bytes);
-        // Named so pdfrx does not hash the whole file on the UI thread.
-        final pdf = await PdfDocument.openData(
-          copy,
-          sourceName: 'search:$assetId',
-        );
-        try {
-          await _extractPages(
-            pages,
-            onProgress: onProgress,
-            read: (pdfIndex) async {
-              if (pdfIndex < 0 || pdfIndex >= pdf.pages.length) return '';
-              final structured = await pdf.pages[pdfIndex].loadStructuredText();
-              return structured.fullText;
-            },
-          );
-          return;
-        } finally {
-          pdf.dispose();
-        }
-      } catch (e) {
-        debugPrint('pdfrx text extract failed for $documentId: $e');
-      }
-
-      final document = sf.PdfDocument(inputBytes: bytes);
-      final extractor = sf.PdfTextExtractor(document);
-      try {
-        await _extractPages(
-          pages,
-          onProgress: onProgress,
-          read: (pdfIndex) => extractor.extractText(
-            startPageIndex: pdfIndex,
-            endPageIndex: pdfIndex,
-          ),
-        );
-      } finally {
-        document.dispose();
-      }
+      await _withPageReader(
+        documentId,
+        assetId,
+        (read) => _extractPages(pages, onProgress: onProgress, read: read),
+      );
     } catch (e) {
       debugPrint('Text extraction failed for $documentId: $e');
     }
+  }
+
+  /// Opens the best text reader for [assetId] — the native parser, then
+  /// PDFium, then Syncfusion — and runs [use] with it. False when no reader
+  /// could be opened (file missing, or too large to parse in memory).
+  Future<bool> _withPageReader(
+    String documentId,
+    String assetId,
+    Future<void> Function(FutureOr<String> Function(int pdfPageIndex) read) use,
+  ) async {
+    final path = await _assets.localPathOf(assetId);
+    if (NativePdfText.isSupported && path != null) {
+      final session = await NativePdfText.open(path);
+      if (session != null) {
+        try {
+          await use(session.extractPage);
+          return true;
+        } finally {
+          await session.close();
+        }
+      }
+    }
+
+    // Syncfusion only accepts a whole document in memory, and parsing it
+    // costs several times the file on top. Past a certain size that is more
+    // than the platform allows, and the process is killed with no error —
+    // so a very large PDF stays unread rather than taking the app down.
+    final size = await _assets.sizeOf(assetId);
+    if (size != null && size > maxOpenableAssetBytes) {
+      debugPrint(
+        'Skipping in-memory text extraction for $documentId: '
+        '${(size / 1e6).round()} MB exceeds the Dart heap limit',
+      );
+      return false;
+    }
+
+    final bytes = await _assets.getBytes(assetId);
+    if (bytes == null) return false;
+
+    // pdfrx (PDFium) works on web and is cheaper than Syncfusion for search.
+    try {
+      final copy = Uint8List.fromList(bytes);
+      // Named so pdfrx does not hash the whole file on the UI thread.
+      final pdf = await PdfDocument.openData(
+        copy,
+        sourceName: 'search:$assetId',
+      );
+      try {
+        await use((pdfIndex) async {
+          if (pdfIndex < 0 || pdfIndex >= pdf.pages.length) return '';
+          final structured = await pdf.pages[pdfIndex].loadStructuredText();
+          return structured.fullText;
+        });
+        return true;
+      } finally {
+        pdf.dispose();
+      }
+    } catch (e) {
+      debugPrint('pdfrx text extract failed for $documentId: $e');
+    }
+
+    final document = sf.PdfDocument(inputBytes: bytes);
+    final extractor = sf.PdfTextExtractor(document);
+    try {
+      await use(
+        (pdfIndex) => extractor.extractText(
+          startPageIndex: pdfIndex,
+          endPageIndex: pdfIndex,
+        ),
+      );
+      return true;
+    } finally {
+      document.dispose();
+    }
+  }
+
+  /// Page text with its case intact, read from the PDF now.
+  ///
+  /// The search index is lower-cased, which is right for search and wrong
+  /// for a worksheet: "5 MW" and "5 mW" are different answers. Document
+  /// quizzes read through this, including for PDFs indexed long ago. Pages
+  /// the PDF cannot be read for now (file not downloaded, too large) fall
+  /// back to the index text, which is better than nothing.
+  Future<List<({int pageIndex, String text})>> pageTextsWithCase(
+    String documentId,
+    Set<int> pageIndices,
+  ) async {
+    final indexed = {
+      for (final p in await pageTexts(documentId))
+        if (pageIndices.contains(p.pageIndex)) p.pageIndex: p.text,
+    };
+    final pages = await (_db.select(_db.notePages)
+          ..where(
+            (p) =>
+                p.documentId.equals(documentId) &
+                p.deletedAt.isNull() &
+                p.pdfPageIndex.isNotNull(),
+          )
+          ..orderBy([(p) => OrderingTerm.asc(p.pageIndex)]))
+        .get();
+    final wanted = [
+      for (final p in pages)
+        if (pageIndices.contains(p.pageIndex)) p,
+    ];
+    final cased = <int, String>{};
+    final assetId = wanted.firstOrNull?.pdfAssetId;
+    if (assetId != null) {
+      try {
+        await _withPageReader(documentId, assetId, (read) async {
+          for (final page in wanted) {
+            try {
+              final text = await read(page.pdfPageIndex!);
+              if (text.trim().isNotEmpty) cased[page.pageIndex] = text;
+            } catch (_) {}
+          }
+        });
+      } catch (e) {
+        debugPrint('Case-preserving text read failed for $documentId: $e');
+      }
+    }
+    final indices = {...indexed.keys, ...cased.keys}.toList()..sort();
+    return [
+      for (final i in indices) (pageIndex: i, text: cased[i] ?? indexed[i]!),
+    ];
   }
 
   Future<void> _extractPages(
@@ -345,7 +401,10 @@ class DocumentTextService {
           .map((r) => r.read(_db.notePages.id.count()) ?? 0)
           .getSingle();
       if (pageCount > maxWebHeadingScanPages) {
-        await _storeOutline(documentId, const []);
+        // `[]` only for a PDF that was read and has no bookmarks. A null
+        // result means the file was not available (not downloaded yet); that
+        // stays unset, so attaching the file later still gets an outline.
+        if (bookmarks != null) await _storeOutline(documentId, const []);
         return;
       }
     }

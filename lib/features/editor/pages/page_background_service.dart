@@ -107,7 +107,7 @@ class PageBackgroundService {
         existing.priority = priority;
       }
       existing.generation = _generation;
-      return existing.completer.future;
+      return _ownHandle(existing);
     }
     final job = _PdfRenderJob(
       key: key,
@@ -122,7 +122,25 @@ class PageBackgroundService {
     );
     queue.enqueue(job);
     _pumpPdfQueue(assetId);
-    return job.completer.future;
+    return _ownHandle(job);
+  }
+
+  /// One render serves every caller that asked for it while it ran; each
+  /// gets its own handle, and the render's handle is released once the last
+  /// has taken one. Handing all of them the same `ui.Image` meant one
+  /// caller disposing it (a comparison view switching pictures) left the
+  /// other holding a disposed image.
+  ///
+  /// No caller can join after completion: the job leaves the queue in the
+  /// same synchronous step that completes it, before these callbacks run.
+  Future<ui.Image?> _ownHandle(_PdfRenderJob job) {
+    job.waiters++;
+    return job.completer.future.then((image) {
+      if (image == null) return null;
+      final mine = image.clone();
+      if (--job.waiters == 0) image.dispose();
+      return mine;
+    });
   }
 
   void _pumpPdfQueue(String assetId) {
@@ -763,6 +781,9 @@ class _PdfRenderJob {
   final double maxRenderSide;
   final Completer<ui.Image?> completer = Completer<ui.Image?>();
   PdfPageRenderCancellationToken? cancelToken;
+
+  /// Callers still to take their own handle; see `_ownHandle`.
+  int waiters = 0;
 }
 
 class _PdfRenderQueue {

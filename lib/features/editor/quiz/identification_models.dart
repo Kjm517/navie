@@ -105,11 +105,16 @@ sealed class IdRegion {
         if (x == null || y == null || w == null || h == null) return null;
         if (w <= 0 || h <= 0) return null;
         final left = _unit(x), top = _unit(y);
+        // A box at the very edge (the Worker flags these as too small) is
+        // clamped into the room left, never past it: a lower clamp bound
+        // above the upper one throws, and that aborted the strict retry.
+        final roomW = 1.0 - left, roomH = 1.0 - top;
+        if (roomW <= 0 || roomH <= 0) return null;
         return IdRect(
           x: left,
           y: top,
-          w: w.clamp(0.001, 1.0 - left).toDouble(),
-          h: h.clamp(0.001, 1.0 - top).toDouble(),
+          w: (w < 0.001 ? 0.001 : w).clamp(0.0, roomW).toDouble(),
+          h: (h < 0.001 ? 0.001 : h).clamp(0.0, roomH).toDouble(),
         );
     }
   }
@@ -466,10 +471,18 @@ class IdentificationItem {
   /// mapping a student is graded on cannot change — only which number points
   /// at which part. Done per attempt so a retake is not answered by rote.
   IdentificationItem withShuffledMarkers(math.Random random) {
-    final numbers = [for (var i = 1; i <= targets.length; i++) i]..shuffle(random);
+    // The asked parts share 1..N among themselves, so the numbers drawn on
+    // the figure (only asked parts are numbered) run without gaps and match
+    // the answer fields; the others take the numbers after them.
+    final askedIds = asked.toSet();
+    final askedCount = targets.where((t) => askedIds.contains(t.id)).length;
+    final low = [for (var i = 1; i <= askedCount; i++) i]..shuffle(random);
+    final high = [for (var i = askedCount + 1; i <= targets.length; i++) i]..shuffle(random);
+    var a = 0, h = 0;
     return copyWith(
       targets: [
-        for (var i = 0; i < targets.length; i++) targets[i].withMarker(numbers[i]),
+        for (final t in targets)
+          t.withMarker(askedIds.contains(t.id) ? low[a++] : high[h++]),
       ],
     );
   }
@@ -594,12 +607,11 @@ class IdentificationPaintPlan {
     final markers = <({int number, IdRegion region, bool emphasised})>[];
     switch (item.mode) {
       case IdentificationMode.markers:
+        // Numbers only for the parts the question has fields for; the other
+        // labels stay covered (covers below) but unnumbered.
         for (final t in item.targets) {
-          markers.add((
-            number: t.marker,
-            region: t.region,
-            emphasised: askedIds.contains(t.id),
-          ));
+          if (!askedIds.contains(t.id)) continue;
+          markers.add((number: t.marker, region: t.region, emphasised: true));
         }
       case IdentificationMode.written:
         // One marked region: the asked target is numbered and emphasised,

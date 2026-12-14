@@ -29,18 +29,51 @@ class GeneratedDiagram {
     required this.concept,
     required this.questions,
     this.reference,
+    this.failedKey,
+    this.failedIssues = const [],
   });
 
   final ArtConcept concept;
 
-  /// Every item built from the picture; they share one image.
+  /// Every item built from the picture; they share one image. Empty when
+  /// the checks could not locate any part: the attempt is still shown in the
+  /// self-check, with [failedKey] and [failedIssues], but yields nothing.
   final List<QuizQuestion> questions;
 
   /// The PDF figure it was drawn from, for the side-by-side comparison.
-  final ({int pageIndex, QuizHighlight box})? reference;
+  final FigureRef? reference;
+
+  /// The picture of an attempt that produced no items.
+  final String? failedKey;
+
+  /// Why that attempt was rejected.
+  final List<String> failedIssues;
 
   IdentificationItem? get item => questions.firstOrNull?.ident;
-  bool get flagged => item?.status == IdentificationStatus.flagged;
+
+  /// Failed the checks (twice), or located nothing: never usable.
+  bool get flagged =>
+      item == null || item!.status == IdentificationStatus.flagged;
+
+  List<String> get issues => item?.issues ?? failedIssues;
+
+  /// The printed labels of [reference], in its crop's 0–1 space, to cover
+  /// when the original is shown for comparison.
+  List<IdRegion> get referenceCovers {
+    final ref = reference;
+    if (ref == null || ref.box.w <= 0 || ref.box.h <= 0) return const [];
+    final c = ref.box;
+    return [
+      for (final l in ref.labels)
+        if (IdRegion.tryParse({
+          'x': (l.x - c.x) / c.w,
+          'y': (l.y - c.y) / c.h,
+          'w': l.w / c.w,
+          'h': l.h / c.h,
+        }) case final region?)
+          region,
+    ];
+  }
 }
 
 class IdentificationArtService {
@@ -77,10 +110,11 @@ class IdentificationArtService {
     required IdentificationMode mode,
     required String sourceText,
     AiGatewayImage? referenceImage,
-    ({int pageIndex, QuizHighlight box})? reference,
+    FigureRef? reference,
     String? documentId,
   }) async {
     List<QuizQuestion> last = const [];
+    Map<String, dynamic>? lastReply;
     for (final strict in [false, true]) {
       final reply = await _client.identificationArt(
         concept: concept.concept,
@@ -101,6 +135,7 @@ class IdentificationArtService {
             ? const [0, 0, 1, 1]
             : [reference.box.x, reference.box.y, reference.box.w, reference.box.h],
       );
+      lastReply = reply;
       if (items.isNotEmpty) last = items;
       if (items.isNotEmpty &&
           items.first.ident!.status == IdentificationStatus.unverified) {
@@ -111,7 +146,25 @@ class IdentificationArtService {
         '(${strict ? 'strict retry' : 'first try'}): ${reply['issues']}',
       );
     }
-    if (last.isEmpty) return null;
+    if (last.isEmpty) {
+      // Drawn, but no part could be located in it. Still shown in the
+      // self-check, with its reasons, so the student sees why it was dropped.
+      final key = lastReply?['key'];
+      if (key is! String || key.isEmpty) return null;
+      final issues = lastReply?['issues'];
+      return GeneratedDiagram(
+        concept: concept,
+        questions: const [],
+        reference: reference,
+        failedKey: key,
+        failedIssues: [
+          if (issues is List)
+            for (final i in issues)
+              if (i is String) i,
+          if (issues is! List || issues.isEmpty) 'No part could be located in the picture.',
+        ],
+      );
+    }
     return GeneratedDiagram(concept: concept, questions: last, reference: reference);
   }
 
@@ -134,8 +187,15 @@ class IdentificationArtService {
   }
 }
 
+/// The Worker refuses a reference larger than this (`MAX_REFERENCE_BYTES` in
+/// worker/src/ai/identification-art.ts).
+const int kMaxReferenceBytes = 400000;
+
 /// Renders the PDF figure as a reference image under 512 px, as FLUX.2 klein
-/// requires. Null when the page cannot be rendered.
+/// requires, and under the Worker's byte limit. A detailed figure can encode
+/// past that limit even at 500 px, so it is redrawn smaller until it fits.
+/// Null when the page cannot be rendered or no size fits: the draw then runs
+/// text-only rather than being refused.
 Future<AiGatewayImage?> renderFigureReference(
   PageBackgroundService backgrounds,
   NotePage page,
@@ -153,27 +213,32 @@ Future<AiGatewayImage?> renderFigureReference(
       box.w * full.width,
       box.h * full.height,
     );
-    final scale = 500 / (src.width > src.height ? src.width : src.height);
-    final w = (src.width * scale).clamp(1, 500).round();
-    final h = (src.height * scale).clamp(1, 500).round();
-    final recorder = ui.PictureRecorder();
-    final canvas = ui.Canvas(recorder);
-    canvas.drawImageRect(
-      full,
-      src,
-      ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
-      ui.Paint()..filterQuality = ui.FilterQuality.medium,
-    );
-    final picture = recorder.endRecording();
-    final image = await picture.toImage(w, h);
-    final data = await image.toByteData(format: ui.ImageByteFormat.png);
-    image.dispose();
-    picture.dispose();
-    if (data == null) return null;
-    return AiGatewayImage(
-      bytes: data.buffer.asUint8List(),
-      mimeType: 'image/png',
-    );
+    for (final side in const [500.0, 400.0, 320.0, 256.0]) {
+      final scale = side / (src.width > src.height ? src.width : src.height);
+      final w = (src.width * scale).clamp(1, side).round();
+      final h = (src.height * scale).clamp(1, side).round();
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder);
+      canvas.drawImageRect(
+        full,
+        src,
+        ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+        ui.Paint()..filterQuality = ui.FilterQuality.medium,
+      );
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(w, h);
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      image.dispose();
+      picture.dispose();
+      if (data == null) return null;
+      if (data.lengthInBytes <= kMaxReferenceBytes) {
+        return AiGatewayImage(
+          bytes: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+          mimeType: 'image/png',
+        );
+      }
+    }
+    return null;
   } finally {
     full.dispose();
   }

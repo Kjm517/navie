@@ -101,6 +101,9 @@ void main() {
       expect(asksAboutDocument('What does Section 230 protect?'), isFalse);
       expect(asksAboutDocument('What is the book of Genesis about?'), isFalse);
       expect(asksAboutDocument('Which part of the cell makes ATP?'), isFalse);
+      expect(asksAboutDocument('Which unit is used to measure force?'), isFalse);
+      expect(asksAboutDocument('Which unit covers enzyme kinetics?'), isTrue);
+      expect(asksAboutDocument('Which chapter covers enzymes?'), isTrue);
     });
 
     test('accepts a page number sent as a string', () {
@@ -207,6 +210,24 @@ void main() {
         (i) => 'Chapter ${i + 1} Some topic   ${i * 20 + 5}',
       ).join('\n');
       expect(looksLikeContentsPage(listing), isTrue);
+    });
+
+    test('keeps subject headings that contain "index" or "contents"', () {
+      expect(
+        looksLikeContentsPage(
+          'Index of refraction\nLight bends when it enters a denser medium.\n'
+          'The index n is the ratio of the speeds.',
+        ),
+        isFalse,
+      );
+      expect(
+        looksLikeContentsPage(
+          'Gastric contents\nThe stomach holds food for up to four hours.',
+        ),
+        isFalse,
+      );
+      expect(looksLikeContentsPage('Contents\nPreface\nIntroduction'), isTrue);
+      expect(looksLikeContentsPage('INDEX\nAbdomen, 12\nAcid, 40'), isTrue);
     });
 
     test('keeps prose that happens to mention numbers', () {

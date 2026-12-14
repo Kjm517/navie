@@ -11,9 +11,13 @@ pages, timer, Generate, history) is shared with the other kinds.
 across the selected kinds, with any remainder going to the earlier kinds.
 Identification fills its share first. A shortfall moves to the other kinds
 with `shiftQuota`. `generateExamQuiz(quotas:)` asks the model per kind and
-backfills with `fillQuotas`, so the total is exact unless the document
-genuinely holds less. The model never writes identification items: on a page
-image it can only point at a printed label, which shows the answer.
+backfills with `fillQuotas`. The requested total is a target, not a
+guarantee: it falls short when the document genuinely holds less, and also
+when the request for the other kinds fails — the quiz then starts with only
+the harvested identification questions (`quiz_flow.dart`). So a short quiz
+does not by itself mean the pages lack material. The model never writes
+identification items: on a page image it can only point at a printed label,
+which shows the answer.
 
 ## Where the pictures come from
 
@@ -82,10 +86,15 @@ page shows the printed labels.
 - **Hotspot taps** are graded by `gradeTap`. Tolerance absorbs an imprecise
   finger, but never reaches into a neighbouring part.
 - **Parts are graded independently.** `QuizAnswer.score` and `parts` carry
-  partial credit, and `correct` means a full score. The results screen sums
-  `points`. `correctCount` in history stays the count of fully correct
-  questions.
+  partial credit, and `correct` means a full score. The results screen and
+  the history score (`QuizHistoryRecord.percent`) both sum `points`.
+  `correctCount` in history stays the count of fully correct questions, for
+  the missed-question review.
 
 Old history has no `ident`, `score` or `parts`. It still parses and still
-renders through the legacy `QuizFigure` path. PDF-figure items keep
-writing a `figure` so older app versions can show them.
+renders through the legacy `QuizFigure` path.
+
+Going the other way is narrower. Only **written-mode PDF-figure items** also
+write a legacy `figure`, so an older app reading a newly generated quiz shows
+those as blanked figures. Numbered-marker and hotspot items, and generated
+diagrams, write no `figure`: an older app has no equivalent of them.

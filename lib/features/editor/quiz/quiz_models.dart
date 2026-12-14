@@ -675,6 +675,11 @@ class QuizFigure {
   }
 }
 
+/// A figure found on a page: where it is, and the boxes of the labels printed
+/// on it, both in page space. The labels let the original be shown with its
+/// answers covered when it is used as a reference.
+typedef FigureRef = ({int pageIndex, QuizHighlight box, List<QuizHighlight> labels});
+
 class QuizHighlight {
   const QuizHighlight({
     required this.x,
@@ -783,8 +788,14 @@ class QuizHighlight {
     }
     x = x.clamp(0.0, 0.98);
     y = y.clamp(0.0, 0.98);
-    w = w.clamp(0.03, 1.0 - x);
-    h = h.clamp(0.012, 1.0 - y);
+    // Bounded by the room left on the page. A precise mark keeps its own
+    // width (a label at the right edge can be narrower than the approximate
+    // minimum); an approximate one gets the minimum only where it fits, so
+    // the lower bound can never pass the upper one and throw.
+    final roomW = 1.0 - x, roomH = 1.0 - y;
+    final minW = precise ? 0.001 : 0.03, minH = precise ? 0.001 : 0.012;
+    w = w.clamp(minW < roomW ? minW : roomW, roomW);
+    h = h.clamp(minH < roomH ? minH : roomH, roomH);
     if (w * h > 0.88) return null;
     return QuizHighlight(x: x, y: y, w: w, h: h, precise: precise);
   }

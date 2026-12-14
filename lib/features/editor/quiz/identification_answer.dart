@@ -74,6 +74,22 @@ class _IdentificationAnswerPanelState
     setState(() => _grading = true);
     final item = _item;
     final graded = gradeDraft(item, widget.draft);
+    // What was submitted, frozen: edits made while the model is grading must
+    // not change the answer being graded.
+    final written = Map<String, String>.of(widget.draft.written);
+    final submission = _settle(item, graded, written);
+    widget.draft.submit(answerFromParts(graded.parts), submission);
+    final answer = await submission;
+    if (!mounted) return;
+    setState(() => _grading = false);
+    widget.onAnswered(answer);
+  }
+
+  Future<QuizAnswer> _settle(
+    IdentificationItem item,
+    ({List<QuizPartAnswer> parts, List<String> undecided}) graded,
+    Map<String, String> written,
+  ) async {
     var parts = graded.parts;
     if (graded.undecided.isNotEmpty) {
       final service = ref.read(identificationArtServiceProvider);
@@ -84,7 +100,7 @@ class _IdentificationAnswerPanelState
         try {
           final ok = await service.gradeSemantically(
             semanticGradePrompt(
-              written: widget.draft.written[id] ?? '',
+              written: written[id] ?? '',
               target: target,
               otherAnswers: [for (final t in item.targets) t.answer],
             ),
@@ -96,9 +112,7 @@ class _IdentificationAnswerPanelState
       }
       parts = settleUndecided(parts, accepted);
     }
-    if (!mounted) return;
-    setState(() => _grading = false);
-    widget.onAnswered(answerFromParts(parts));
+    return answerFromParts(parts);
   }
 
   QuizPartAnswer? _part(String id) {

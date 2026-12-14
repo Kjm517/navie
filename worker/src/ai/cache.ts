@@ -46,6 +46,25 @@ export interface CacheKeyParts {
   userId?: string;
 }
 
+/**
+ * Retires Workers AI vision answers cached before multi-image requests were
+ * refused and `max_tokens` was sent. Those answers read only the first image
+ * (and were often cut off), but were stored under the key for every image,
+ * so without this an identical request kept getting the one-page answer.
+ */
+export const WORKERS_AI_VISION_CACHE_VERSION = 'wai-vision-2';
+
+/** The prompt version a cached answer from [provider] is keyed under. */
+export function cacheVersionFor(
+  promptVersion: string,
+  provider: string,
+  imageCount: number,
+): string {
+  return provider === 'workers-ai' && imageCount > 0
+    ? `${promptVersion}+${WORKERS_AI_VISION_CACHE_VERSION}`
+    : promptVersion;
+}
+
 export async function cacheKey(parts: CacheKeyParts): Promise<string> {
   const canonical = [
     parts.userId ?? 'global',

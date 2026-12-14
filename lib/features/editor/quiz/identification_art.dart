@@ -59,6 +59,40 @@ int artNeeded(IdentificationMode mode, int need) {
   return ((need + per - 1) ~/ per).clamp(1, kMaxArtPerQuiz);
 }
 
+/// The most page text the Worker reads when checking that a part is named
+/// (`MAX_SOURCE_CHARS` in worker/src/ai/identification-art.ts).
+const int kArtSourceChars = 4000;
+
+/// Ceiling on the source block of [artPlanPrompt]. The gateway refuses
+/// prompts over 200,000 characters before inference; this leaves room for
+/// the instructions and keeps planning one ordinary-sized request.
+const int kArtPlanSourceChars = 120000;
+
+/// One bounded excerpt per page, in page order: the text the planner reads
+/// *and* the text the draw request sends for that page.
+///
+/// Planning from the same excerpt the Worker will check is what keeps a part
+/// the planner accepted from failing the Worker's grounding check because it
+/// was named only past the cut-off.
+List<QuizSourcePage> artSourceExcerpts(List<QuizSourcePage> pages) {
+  final byPage = <int, StringBuffer>{};
+  for (final p in pages) {
+    final buf = byPage.putIfAbsent(p.pageIndex, StringBuffer.new);
+    if (buf.isNotEmpty) buf.write('\n');
+    buf.write(p.text);
+  }
+  final out = <QuizSourcePage>[];
+  var total = 0;
+  for (final index in byPage.keys.toList()..sort()) {
+    var text = byPage[index]!.toString();
+    if (text.length > kArtSourceChars) text = text.substring(0, kArtSourceChars);
+    if (total + text.length > kArtPlanSourceChars) break;
+    total += text.length;
+    out.add(QuizSourcePage(pageIndex: index, text: text));
+  }
+  return out;
+}
+
 String artPlanPrompt({
   required List<QuizSourcePage> pages,
   required int concepts,
@@ -99,18 +133,27 @@ List<ArtConcept> parseArtPlan(String text, List<QuizSourcePage> pages) {
     return const [];
   }
   if (decoded is! List) return const [];
+  if (pages.isEmpty) return const [];
   final pageText = {for (final p in pages) p.pageIndex: p.text};
-  final allText = pages.map((p) => p.text).join('\n');
   final out = <ArtConcept>[];
   for (final raw in decoded) {
     if (raw is! Map) continue;
     final concept = (raw['concept'] ?? '').toString().trim();
-    final page = (raw['pageIndex'] as num?)?.toInt() ?? -1;
+    final pageRaw = raw['pageIndex'];
+    // A malformed entry is skipped, not allowed to throw away the plan.
+    final int page;
+    if (pageRaw == null) {
+      page = -1;
+    } else if (pageRaw is num) {
+      page = pageRaw.toInt();
+    } else if (pageRaw is String && int.tryParse(pageRaw.trim()) != null) {
+      page = int.parse(pageRaw.trim());
+    } else {
+      continue;
+    }
     final partsRaw = raw['parts'];
     if (concept.isEmpty || partsRaw is! List) continue;
-    final text = pageText[page] ?? allText;
-    final seen = <String>{};
-    final parts = <({String answer, List<String> synonyms})>[];
+    final candidates = <({String answer, List<String> synonyms})>[];
     for (final p in partsRaw) {
       if (p is! Map) continue;
       final answer = (p['answer'] ?? '').toString().trim();
@@ -121,13 +164,38 @@ List<ArtConcept> parseArtPlan(String text, List<QuizSourcePage> pages) {
           for (final s in synRaw)
             if (s is String && s.trim().isNotEmpty && s.length <= 60) s.trim(),
       ];
-      if (!termInSource(answer, text) &&
-          !synonyms.any((s) => termInSource(s, text))) {
-        continue;
+      candidates.add((answer: answer, synonyms: synonyms));
+    }
+    // Grounded against one page's excerpt — the one the draw will send. When
+    // the model's page index names no selected page, the page that grounds
+    // the most parts is used, so grounding and drawing still agree.
+    List<({String answer, List<String> synonyms})> grounded(String text) {
+      final seen = <String>{};
+      final kept = <({String answer, List<String> synonyms})>[];
+      for (final c in candidates) {
+        if (!termInSource(c.answer, text) &&
+            !c.synonyms.any((s) => termInSource(s, text))) {
+          continue;
+        }
+        if (!seen.add(normalizeAnswer(c.answer))) continue;
+        kept.add(c);
+        if (kept.length >= kMaxMarkersPerItem) break;
       }
-      if (!seen.add(normalizeAnswer(answer))) continue;
-      parts.add((answer: answer, synonyms: synonyms));
-      if (parts.length >= kMaxMarkersPerItem) break;
+      return kept;
+    }
+
+    var pageIndex = page;
+    var parts = const <({String answer, List<String> synonyms})>[];
+    if (pageText.containsKey(page)) {
+      parts = grounded(pageText[page]!);
+    } else {
+      for (final p in pages) {
+        final g = grounded(p.text);
+        if (g.length > parts.length) {
+          parts = g;
+          pageIndex = p.pageIndex;
+        }
+      }
     }
     if (parts.length < 2) continue;
     // The concept must not give the parts away: "a cell showing the nucleus".
@@ -137,11 +205,7 @@ List<ArtConcept> parseArtPlan(String text, List<QuizSourcePage> pages) {
       return words.every(conceptWords.contains);
     });
     if (leaks) continue;
-    out.add(ArtConcept(
-      concept: concept,
-      pageIndex: pageText.containsKey(page) ? page : pages.first.pageIndex,
-      parts: parts,
-    ));
+    out.add(ArtConcept(concept: concept, pageIndex: pageIndex, parts: parts));
   }
   return out;
 }

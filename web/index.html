@@ -36,14 +36,17 @@
     /* The app's own canvas colours (AppTokens.canvas). The page shows through
        before Flutter's first frame and whenever the canvas is re-created or
        resized; left white, that read as the app blinking. */
+    :root { --app-canvas: #EEF0F3; }
+    @media (prefers-color-scheme: dark) {
+      :root { --app-canvas: #0F1119; }
+    }
+    /* Both elements read the variable: body does not inherit the root's
+       background, so setting only html left the body light in dark mode. */
     html, body {
       height: 100%;
       margin: 0;
       overscroll-behavior: none;
-      background-color: #EEF0F3;
-    }
-    @media (prefers-color-scheme: dark) {
-      html, body { background-color: #0F1119; }
+      background-color: var(--app-canvas);
     }
     /* Keep pens from scrolling the page instead of drawing. */
     flt-glass-pane, flt-scene-host {
@@ -58,11 +61,11 @@
         var saved = JSON.parse(localStorage.getItem('flutter.theme_mode') || 'null');
         var dark = saved === 'dark' ||
           (saved !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-        var colour = dark ? '#0F1119' : '#EEF0F3';
-        document.documentElement.style.backgroundColor = colour;
-        document.addEventListener('DOMContentLoaded', function () {
-          document.body.style.backgroundColor = colour;
-        });
+        // Set synchronously, before the body exists, on the variable both
+        // html and body use. Waiting for DOMContentLoaded meant the body
+        // painted the system colour until deferred scripts (pdf.js) loaded.
+        document.documentElement.style.setProperty(
+          '--app-canvas', dark ? '#0F1119' : '#EEF0F3');
       } catch (e) {}
     })();
   </script>

@@ -77,9 +77,6 @@ Future<List<QuizQuestion>> generateExamQuiz({
 
   for (var round = 0; round < 3 && filled() < wanted; round++) {
     final need = wanted - filled();
-    final ask = round == 0
-        ? quizOversampleCount(wanted)
-        : min(wanted, need + 4);
     // What each kind still lacks. Asking for "N questions of these kinds"
     // left the split to the model; naming the count per kind does not.
     final missing = split == null
@@ -89,10 +86,23 @@ Future<List<QuizQuestion>> generateExamQuiz({
               if (e.value > (byKind[e.key]?.length ?? 0))
                 e.key: e.value - (byKind[e.key]?.length ?? 0),
           };
-    final splitLine = missing == null || missing.isEmpty
+    // The request per kind comes first and the total is their sum, so the
+    // prompt never demands one number overall and another by kind.
+    final perKind = missing == null || missing.isEmpty
+        ? null
+        : {
+            for (final e in missing.entries)
+              e.key: round == 0 ? quizOversampleCount(e.value) : e.value + 1,
+          };
+    final ask = perKind != null
+        ? perKind.values.fold<int>(0, (n, v) => n + v)
+        : round == 0
+        ? quizOversampleCount(wanted)
+        : min(wanted, need + 4);
+    final splitLine = perKind == null
         ? null
         : 'Split the questions by kind, exactly: '
-              '${missing.entries.map((e) => '${round == 0 ? quizOversampleCount(e.value) : e.value + 1} ${e.key.name}').join(', ')}.';
+              '${perKind.entries.map((e) => '${e.value} ${e.key.name}').join(', ')}.';
     var extra = [
       if (additionalInstructions != null &&
           additionalInstructions.trim().isNotEmpty)
@@ -238,9 +248,13 @@ Future<List<QuizQuestion>> extractDocumentQuiz({
 ///
 /// [compactQuizPages] keeps only sentences that read like teachable prose,
 /// which is exactly what a question is not: numbered stems, option rows and
-/// "1. B  2. D" answer keys would all be thrown away. Answer-key pages are
-/// kept even past the budget, since a key usually sits at the very end of
-/// the file and is the part that matters most.
+/// "1. B  2. D" answer keys would all be thrown away. Separate answer-key
+/// pages get a reserved share of the budget, taken from the end of the
+/// selection first, since a key usually sits at the very end of the file and
+/// is the part that matters most. The reserve is bounded: a worksheet with an
+/// inline "Correct Answer:" on every page is all questions, and letting each
+/// of those pages bypass the budget crowded out the rest (and could pass the
+/// gateway's prompt limit). Inline-answer pages count as question pages.
 List<QuizSourcePage> documentQuizPages(
   List<SourcePassage> passages, {
   int maxChars = 40000,
@@ -253,15 +267,16 @@ List<QuizSourcePage> documentQuizPages(
     if (text.length > maxPageChars) text = text.substring(0, maxPageChars);
     all.add(QuizSourcePage(pageIndex: p.pageIndex, text: text));
   }
-  final keys = {
-    for (final page in all)
-      if (looksLikeAnswerKey(page.text)) page.pageIndex,
-  };
-  var budget =
-      maxChars -
-      all
-          .where((p) => keys.contains(p.pageIndex))
-          .fold<int>(0, (n, p) => n + p.text.length);
+  final reserve = maxChars ~/ 3;
+  final keys = <int>{};
+  var reserved = 0;
+  for (final page in all.reversed) {
+    if (!looksLikeSeparateAnswerKey(page.text)) continue;
+    if (reserved + page.text.length > reserve) continue;
+    keys.add(page.pageIndex);
+    reserved += page.text.length;
+  }
+  var budget = maxChars - reserved;
   final out = <QuizSourcePage>[];
   for (final page in all) {
     if (keys.contains(page.pageIndex)) {
@@ -274,6 +289,16 @@ List<QuizSourcePage> documentQuizPages(
   }
   return out;
 }
+
+final _separateKeyRe = RegExp(
+  r'\banswer\s*key\b|\bkey\s+to\s+(correction|answers)\b|^\s*answers?\s*:?\s*$',
+  caseSensitive: false,
+  multiLine: true,
+);
+
+/// A page that is (or opens) a separate key — "Answer Key", "Answers" — as
+/// opposed to a question page with an inline "Correct Answer: B".
+bool looksLikeSeparateAnswerKey(String text) => _separateKeyRe.hasMatch(text);
 
 final _answerKeyRe = RegExp(
   r'\banswer\s*key\b|\bkey\s+to\s+(correction|answers)\b|'
@@ -308,13 +333,20 @@ bool quizResponseTruncated(String text) {
 
 /// Parses a document-extraction reply. Malformed items are dropped one by
 /// one, never the whole reply.
-List<QuizQuestion> parseDocumentQuizQuestions(String text) => [
-  for (final item in decodeQuizQuestionArray(text))
-    if (item is Map)
-      if (documentQuestionFromJson(Map<String, dynamic>.from(item))
-          case final q?)
-        q,
-];
+List<QuizQuestion> parseDocumentQuizQuestions(String text) {
+  final out = <QuizQuestion>[];
+  for (final item in decodeQuizQuestionArray(text)) {
+    if (item is! Map) continue;
+    try {
+      final q = documentQuestionFromJson(Map<String, dynamic>.from(item));
+      if (q != null) out.add(q);
+    } catch (e) {
+      // One row with the wrong field types must not cost the rows around it.
+      debugPrint('Dropped a malformed document-quiz row: $e');
+    }
+  }
+  return out;
+}
 
 final _optionLetter = RegExp(r'^\(?[A-Fa-f][.)]\s+');
 final _itemNumber = RegExp(r'^\d{1,3}\s*[.)]\s+');
@@ -333,9 +365,12 @@ QuizQuestion? documentQuestionFromJson(Map<String, dynamic> json) {
   );
   if (prompt.isEmpty) return null;
 
+  final choicesRaw = json['choices'];
   var choices = [
-    for (final c in (json['choices'] as List? ?? const []))
-      if (c.toString().trim() case final text when text.isNotEmpty) text,
+    if (choicesRaw is List)
+      for (final c in choicesRaw)
+        if (c is String || c is num)
+          if (c.toString().trim() case final text when text.isNotEmpty) text,
   ];
   // Strip "A." / "b)" only when every option carries one: an option that
   // merely begins with a capital and a full stop ("A. niger") is left alone.
@@ -352,7 +387,8 @@ QuizQuestion? documentQuestionFromJson(Map<String, dynamic> json) {
   if (kind == QuizKind.identification) kind = QuizKind.shortAnswer;
 
   var accepted = (json['acceptedAnswer'] ?? '').toString().trim();
-  var correct = (json['correctIndex'] as num?)?.toInt() ?? -1;
+  final correctRaw = json['correctIndex'];
+  var correct = correctRaw is num ? correctRaw.toInt() : -1;
 
   if (kind == QuizKind.trueFalse) {
     final a = accepted.toLowerCase();
@@ -403,7 +439,7 @@ QuizQuestion? documentQuestionFromJson(Map<String, dynamic> json) {
     correctIndex: correct,
     acceptedAnswer: accepted,
     explanation: (json['explanation'] ?? '').toString().trim(),
-    pageIndex: (json['pageIndex'] as num?)?.toInt() ?? 0,
+    pageIndex: json['pageIndex'] is num ? (json['pageIndex'] as num).toInt() : 0,
     sourceQuote: (json['sourceQuote'] ?? '').toString().trim(),
     // Anything not plainly claimed as the document's own is treated as the
     // model's: wrongly calling an AI answer "from your document" is the
@@ -414,15 +450,35 @@ QuizQuestion? documentQuestionFromJson(Map<String, dynamic> json) {
   );
 }
 
+/// The option [answer] names, or -1.
+///
+/// Exact text first. Only then a looser comparison, which keeps signs —
+/// "-5 °C" and "5 °C" must not normalise to the same option — and which
+/// overrides the model's index only when exactly one option matches.
 int _matchChoice(List<String> choices, String answer) {
   if (answer.isEmpty) return -1;
-  final a = _norm(answer.replaceFirst(_optionLetter, ''));
+  final stripped = answer.replaceFirst(_optionLetter, '');
+  String exact(String s) =>
+      s.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+  final e = exact(stripped);
+  if (e.isEmpty) return -1;
+  final exactHits = [
+    for (var i = 0; i < choices.length; i++)
+      if (exact(choices[i]) == e) i,
+  ];
+  if (exactHits.length == 1) return exactHits.single;
+  final a = _normSigned(stripped);
   if (a.isEmpty) return -1;
-  for (var i = 0; i < choices.length; i++) {
-    if (_norm(choices[i]) == a) return i;
-  }
-  return -1;
+  final hits = [
+    for (var i = 0; i < choices.length; i++)
+      if (_normSigned(choices[i]) == a) i,
+  ];
+  return hits.length == 1 ? hits.single : -1;
 }
+
+/// [_norm], but a minus sign before a number survives as a word.
+String _normSigned(String s) =>
+    _norm(s.replaceAll(RegExp(r'[-−–](?=\s*\d)'), ' minus '));
 
 List<QuizSourcePage> compactQuizPages(
   List<SourcePassage> passages, {
@@ -901,11 +957,52 @@ class LocalQuizGenerator {
 }
 
 /// Grades a short-answer string against the accepted term.
+///
+/// A numeric answer is compared as a value and a unit: substring matching
+/// turned "0.5 in" into "0 5 in" and accepted "5 in". Written definitions
+/// keep the loose term match.
 bool answersMatch(String written, String accepted) {
+  final key = parseNumericAnswer(accepted);
+  if (key != null) {
+    final given = parseNumericAnswer(written);
+    if (given == null) return false;
+    final tolerance = 1e-9 * max(1.0, key.value.abs());
+    if ((given.value - key.value).abs() > tolerance) return false;
+    return given.unit.isEmpty ||
+        key.unit.isEmpty ||
+        _unitsMatch(given.unit, key.unit);
+  }
   final a = _norm(written);
   final b = _norm(accepted);
   if (a.isEmpty) return false;
   return a == b || b.contains(a) || a.contains(b);
+}
+
+final _numericAnswer = RegExp(
+  r'^\s*([-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*(.*?)\s*\.?\s*$',
+);
+
+/// A number with an optional unit after it ("0.50 in", "-5 °C", "1,200 N").
+/// Null when the text does not start with a number, or the rest is prose.
+({double value, String unit})? parseNumericAnswer(String text) {
+  final m = _numericAnswer.firstMatch(text);
+  if (m == null) return null;
+  final number = m.group(1)!.replaceAll('−', '-').replaceAll(',', '');
+  if (!RegExp(r'\d').hasMatch(number)) return null;
+  final value = double.tryParse(number);
+  if (value == null) return null;
+  final unit = m.group(2)!.trim().replaceAll(RegExp(r'\s+'), ' ');
+  // "5 is the number of..." is a sentence, not a unit.
+  if (unit.split(' ').length > 3) return null;
+  return (value: value, unit: unit);
+}
+
+/// Units equal ignoring case, except a first letter that differs only in
+/// case: that is where SI prefixes live, and "MW" is not "mW".
+bool _unitsMatch(String a, String b) {
+  if (a == b) return true;
+  if (a.toLowerCase() != b.toLowerCase()) return false;
+  return a.isEmpty || b.isEmpty || a[0] == b[0];
 }
 
 String _norm(String s) =>
@@ -934,8 +1031,35 @@ List<dynamic> decodeQuizQuestionArray(String text) {
     } catch (_) {}
   }
 
+  // The end of the last complete element, found by walking the JSON: a
+  // literal "}" inside an unfinished string is text, not a boundary.
   final slice = cleaned.substring(start);
-  final lastComplete = slice.lastIndexOf('}');
+  var depth = 0;
+  var inString = false;
+  var escaped = false;
+  var lastComplete = -1;
+  for (var i = 0; i < slice.length; i++) {
+    final c = slice[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      inString = true;
+    } else if (c == '[' || c == '{') {
+      depth++;
+    } else if (c == ']' || c == '}') {
+      depth--;
+      if (depth == 1) lastComplete = i;
+      if (depth <= 0) break;
+    }
+  }
   if (lastComplete < 0) return const [];
   try {
     final decoded = jsonDecode('${slice.substring(0, lastComplete + 1)}]');

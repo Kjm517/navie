@@ -219,7 +219,10 @@ List<PdfTextLine> _joinRuns(List<PdfTextLine> lines) {
   for (final line in order) {
     final i = out.lastIndexWhere((o) {
       final h = math.max(o.h, line.h);
-      final gap = line.x - (o.x + o.w);
+      // Left and right by x, not by sort order: a run set a hair higher on
+      // the same baseline is visited first even when it is the right half.
+      final (l, r) = o.x <= line.x ? (o, line) : (line, o);
+      final gap = r.x - (l.x + l.w);
       return (o.y - line.y).abs() <= h * 0.3 &&
           (o.h - line.h).abs() <= h * 0.25 &&
           gap >= -h * 0.2 &&
@@ -230,17 +233,18 @@ List<PdfTextLine> _joinRuns(List<PdfTextLine> lines) {
       continue;
     }
     final o = out[i];
+    final (first, second) = o.x <= line.x ? (o, line) : (line, o);
     final left = math.min(o.x, line.x);
     final top = math.min(o.y, line.y);
     final right = math.max(o.x + o.w, line.x + line.w);
     final bottom = math.max(o.y + o.h, line.y + line.h);
     out[i] = PdfTextLine(
-      text: '${o.text.trimRight()} ${line.text.trimLeft()}',
+      text: '${first.text.trimRight()} ${second.text.trimLeft()}',
       x: left,
       y: top,
       w: right - left,
       h: bottom - top,
-      chars: [...o.chars, ...line.chars],
+      chars: [...first.chars, ...second.chars],
     );
   }
   return out;
@@ -602,15 +606,18 @@ List<QuizQuestion> identificationItemsFromLabels(
   }
   if (targets.length < 2) return const [];
 
+  // Covers are the printed labels, every copy of each: a figure that prints
+  // "Femur" twice asks it once (the targets above are de-duplicated), but
+  // the second copy must not stay readable during the question.
   final image = IdentificationImage(
     kind: IdentificationImageKind.pdfFigure,
     pageIndex: pageIndex,
     crop: [crop.x, crop.y, crop.w, crop.h],
-    covers: [for (final t in targets) t.region],
+    covers: [for (final l in labels) _intoCrop(crop, l.box)],
   );
   final legacyFigure = QuizFigure(
     region: crop,
-    erase: [for (final l in kept) l.box],
+    erase: [for (final l in labels) l.box],
     targetIndex: 0,
   );
 
@@ -646,7 +653,7 @@ List<QuizQuestion> identificationItemsFromLabels(
           : QuizFigure(
               region: legacyFigure.region,
               erase: legacyFigure.erase,
-              targetIndex: legacyIndex,
+              targetIndex: labels.indexOf(kept[legacyIndex]),
             ),
       ident: IdentificationItem(
         mode: mode,
@@ -752,14 +759,30 @@ String? figureCaption(QuizHighlight region, List<PdfTextLine> lines) {
 /// biology texts, and their arrows are as much a question as a label is —
 /// with the answer printed in the caption rather than on the picture, so
 /// nothing on the cropped image gives it away.
-({String subject, String answer, List<String> synonyms})? arrowTarget(
-  String caption,
-) {
-  final m = RegExp(
-    r'([A-Za-z][A-Za-z\s\-]{1,80}?)\s*\((?:white |black |red |small |large )?(?:arrows?|arrowheads?)\)',
+({String subject, String answer, List<String> synonyms, String pointer})?
+    arrowTarget(String caption) {
+  final matches = RegExp(
+    r'([A-Za-z][A-Za-z\s\-]{1,80}?)\s*\((white |black |red |small |large )?(arrows?|arrowheads?)\)',
     caseSensitive: false,
-  ).firstMatch(caption);
-  if (m == null) return null;
+  ).allMatches(caption).toList();
+  if (matches.isEmpty) return null;
+  final m = matches.first;
+  String pointerOf(RegExpMatch x) {
+    final kind = x.group(3)!.toLowerCase();
+    final plural = kind.endsWith('s') ? kind : '${kind}s';
+    final colour = x.group(2)?.trim().toLowerCase();
+    return colour == null || colour.isEmpty ? plural : '$colour $plural';
+  }
+
+  // "nuclei (black arrows) and fibres (white arrows)": two groups. The
+  // question must say which arrows it means, and when the caption gives no
+  // way to tell them apart it cannot be asked fairly at all.
+  var pointer = 'arrows';
+  if (matches.length > 1) {
+    final pointers = matches.map(pointerOf).toList();
+    if (pointers.toSet().length != pointers.length) return null;
+    pointer = pointers.first;
+  }
   var phrase = m.group(1)!.trim();
   // Only the clause the arrow belongs to: "... rods are unstained spores".
   final clause = RegExp(
@@ -799,7 +822,7 @@ String? figureCaption(QuizHighlight region, List<PdfTextLine> lines) {
           !subjectWords.toLowerCase().contains(answer.toLowerCase())
       ? subjectWords
       : '';
-  return (subject: subject, answer: answer, synonyms: synonyms);
+  return (subject: subject, answer: answer, synonyms: synonyms, pointer: pointer);
 }
 
 /// A written question about what an unlabelled figure's arrows point at.
@@ -824,8 +847,8 @@ QuizQuestion? arrowQuestion(
   return QuizQuestion(
     kind: QuizKind.identification,
     prompt: target.subject.isEmpty
-        ? 'What do the arrows in this figure point to?'
-        : 'This figure shows ${target.subject}. What do the arrows point to?',
+        ? 'What do the ${target.pointer} in this figure point to?'
+        : 'This figure shows ${target.subject}. What do the ${target.pointer} point to?',
     choices: const [],
     correctIndex: 0,
     acceptedAnswer: target.answer,

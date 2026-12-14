@@ -162,6 +162,7 @@ class AiGatewayClient {
         body['error'] as String? ??
             'Diagram request failed (${response.statusCode}).',
         code: response.statusCode == 429 ? budgetExceededCode : null,
+        status: response.statusCode,
       );
     }
     return body;
@@ -222,12 +223,16 @@ class AiGatewayResult {
 }
 
 class AiGatewayException implements Exception {
-  const AiGatewayException(this.message, {this.code});
+  const AiGatewayException(this.message, {this.code, this.status});
 
   final String message;
 
   /// [AiGatewayClient.budgetExceededCode] when the server stopped on cost.
   final String? code;
+
+  /// The HTTP status, when the server answered. Null for a refusal made
+  /// before any request (no endpoint, not signed in).
+  final int? status;
 
   bool get isBudget => code == AiGatewayClient.budgetExceededCode;
 

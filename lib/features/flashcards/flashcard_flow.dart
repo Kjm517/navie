@@ -196,10 +196,19 @@ class _FlashcardFlowState extends ConsumerState<FlashcardFlow> {
   /// several decks per book, and five rows all titled after the book could
   /// not be told apart.
   String _deckTitle(List<OutlineNode> outline) {
-    if (_source.mode == QuizSourceMode.sections &&
-        _source.sectionIds.length == 1) {
-      final node = OutlineNode.find(outline, _source.sectionIds.first);
-      if (node != null && node.title.trim().isNotEmpty) return node.title;
+    if (_source.mode == QuizSourceMode.sections) {
+      // The picker stores a checked chapter with all its subsections; those
+      // are represented by the chapter, so only the topmost selected ids
+      // count towards "one section".
+      final ids = _source.sectionIds;
+      final top = [
+        for (final id in ids)
+          if (!OutlineNode.ancestorIds(id).any(ids.contains)) id,
+      ];
+      if (top.length == 1) {
+        final node = OutlineNode.find(outline, top.single);
+        if (node != null && node.title.trim().isNotEmpty) return node.title;
+      }
     }
     return widget.title;
   }

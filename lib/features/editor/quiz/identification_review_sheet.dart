@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../../app/design.dart';
 import 'identification_art_service.dart';
 import 'identification_view.dart';
+import 'quiz_models.dart';
 
 /// The self-check every generated diagram passes before it can be asked.
 ///
@@ -56,6 +57,12 @@ class _IdentificationReviewSheetState extends State<IdentificationReviewSheet> {
   final _accepted = <int, bool>{};
   final _showOriginal = <int>{};
 
+  /// Diagrams whose generated picture is on screen. Approving one the
+  /// student could not see would mark an unseen drawing as verified.
+  final _seen = <int>{};
+
+  bool _approvable(int i) => !widget.diagrams[i].flagged && _seen.contains(i);
+
   @override
   Widget build(BuildContext context) {
     final t = context.tokens;
@@ -106,12 +113,12 @@ class _IdentificationReviewSheetState extends State<IdentificationReviewSheet> {
               child: FilledButton(
                 onPressed: () => Navigator.of(context).pop([
                   for (final i in usable)
-                    if (_accepted[i] == true) widget.diagrams[i],
+                    if (_accepted[i] == true && _approvable(i)) widget.diagrams[i],
                 ]),
                 child: Text(
                   usable.isEmpty
                       ? 'Continue without them'
-                      : 'Continue with ${usable.where((i) => _accepted[i] == true).length} '
+                      : 'Continue with ${usable.where((i) => _accepted[i] == true && _approvable(i)).length} '
                             'of ${usable.length}',
                 ),
               ),
@@ -125,7 +132,29 @@ class _IdentificationReviewSheetState extends State<IdentificationReviewSheet> {
   Widget _tile(BuildContext context, int i) {
     final t = context.tokens;
     final diagram = widget.diagrams[i];
-    final item = diagram.item!;
+    // An attempt that located nothing has no item; its picture is still
+    // shown, with the reasons it was dropped.
+    final item = diagram.item ??
+        IdentificationItem(
+          mode: IdentificationMode.written,
+          image: IdentificationImage(
+            kind: IdentificationImageKind.generated,
+            pageIndex: diagram.concept.pageIndex,
+            crop: diagram.reference == null
+                ? const [0, 0, 1, 1]
+                : [
+                    diagram.reference!.box.x,
+                    diagram.reference!.box.y,
+                    diagram.reference!.box.w,
+                    diagram.reference!.box.h,
+                  ],
+            assetKey: diagram.failedKey,
+          ),
+          targets: const [],
+          asked: const [],
+          status: IdentificationStatus.flagged,
+          issues: diagram.failedIssues,
+        );
     final original = _showOriginal.contains(i);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -151,6 +180,22 @@ class _IdentificationReviewSheetState extends State<IdentificationReviewSheet> {
           revealed: false,
           height: 240,
           showOriginal: original,
+          // The book's figure with its printed labels covered: a generated
+          // item carries no covers of its own for the original.
+          originalCovers: diagram.referenceCovers,
+          onLoaded: (ok) {
+            if (original) return;
+            final had = _seen.contains(i);
+            if (ok == had) return;
+            setState(() {
+              if (ok) {
+                _seen.add(i);
+              } else {
+                _seen.remove(i);
+                _accepted.remove(i);
+              }
+            });
+          },
         ),
         if (diagram.reference != null)
           Align(
@@ -178,19 +223,33 @@ class _IdentificationReviewSheetState extends State<IdentificationReviewSheet> {
             'Flagged — it failed the automatic checks twice and will not be used:',
             style: TextStyle(color: t.textSecondary, fontWeight: FontWeight.w600),
           ),
-          for (final issue in item.issues)
+          for (final issue in diagram.issues)
             Text('• $issue', style: TextStyle(color: t.textMuted, fontSize: 13)),
-        ] else
+        ] else ...[
+          if (!_seen.contains(i))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                'The new diagram has not loaded, so it cannot be approved. '
+                'You can discard it or continue without it.',
+                style: TextStyle(color: t.textMuted, fontSize: 12),
+              ),
+            ),
           SegmentedButton<bool>(
-            segments: const [
-              ButtonSegment(value: true, label: Text('Matches, use it')),
-              ButtonSegment(value: false, label: Text('Discard')),
+            segments: [
+              ButtonSegment(
+                value: true,
+                enabled: _seen.contains(i),
+                label: const Text('Matches, use it'),
+              ),
+              const ButtonSegment(value: false, label: Text('Discard')),
             ],
             emptySelectionAllowed: true,
             selected: {?_accepted[i]},
             onSelectionChanged: (s) =>
                 setState(() => _accepted[i] = s.firstOrNull ?? false),
           ),
+        ],
       ],
     );
   }

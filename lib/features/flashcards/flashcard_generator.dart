@@ -49,11 +49,22 @@ bool looksLikeContentsPage(String text) {
       .where((l) => l.isNotEmpty)
       .toList();
   if (lines.isEmpty) return false;
+  final referenced = lines.where(_trailingPageNumber.hasMatch).length;
+  // A heading that is the word alone ("Contents", "Index") marks the page.
+  // The word inside a subject heading does not: "Index of refraction" and
+  // "Gastric contents" are chapters, not listings — unless the page also
+  // reads like one.
+  final standalone = lines.take(3).any((l) {
+    final words = l.toLowerCase().replaceAll(RegExp(r'[^a-z ]'), ' ').trim();
+    return RegExp(r'^(table of contents|(brief |detailed )?contents|(subject |general )?index)$')
+        .hasMatch(words.replaceAll(RegExp(r'\s+'), ' '));
+  });
+  if (standalone) return true;
   final heading = lines.take(3).join(' ').toLowerCase();
-  if (RegExp(r'\b(table of )?contents\b|^index\b').hasMatch(heading)) {
+  if (RegExp(r'\b(table of )?contents\b|^index\b').hasMatch(heading) &&
+      referenced >= 3) {
     return true;
   }
-  final referenced = lines.where(_trailingPageNumber.hasMatch).length;
   return referenced >= 5 && referenced >= lines.length * 0.5;
 }
 
@@ -287,7 +298,10 @@ List<DraftCard> parseFlashcards(String raw) {
 final _documentQuestion = RegExp(
   r'\b(chapter|unit|appendix|module|lesson)\s+[0-9ivxlc]+\b'
   r'|\bpage\s+\d+'
-  r'|\bwhich\s+(chapter|unit|module|lesson|appendix)\b'
+  // "Which unit" alone is a measurement question ("Which unit is used to
+  // measure force?"); only with document-structure context is it layout.
+  r'|\bwhich\s+(chapter|module|lesson|appendix)\b'
+  r'|\bwhich\s+unit\s+(covers|discusses|describes|explains|introduces|deals|of\s+(the|this)\s+(book|course|textbook))\b'
   r'|\bwhich\s+section\s+(covers|discusses|describes|explains)\b'
   r'|\btitle\s+of\s+(the\s+|this\s+)?(chapter|section|unit|book|module|lesson)\b'
   r'|\btable\s+of\s+contents\b'

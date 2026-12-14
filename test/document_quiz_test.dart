@@ -133,6 +133,56 @@ void main() {
     });
   });
 
+  group('review fixes', () {
+    test('a keyed option keeps its sign', () {
+      final q = documentQuestionFromJson({
+        'kind': 'multipleChoice',
+        'prompt': 'What is the freezing point here?',
+        'choices': ['-5 °C', '5 °C', '0 °C'],
+        'correctIndex': 1,
+        'acceptedAnswer': '5 °C',
+      })!;
+      expect(q.correctIndex, 1);
+    });
+
+    test('one malformed row does not cost the others', () {
+      final qs = parseDocumentQuizQuestions(jsonEncode([
+        {'kind': 'shortAnswer', 'prompt': 'Name the valve.', 'acceptedAnswer': 'Globe valve'},
+        {'kind': 'multipleChoice', 'prompt': 'Pick one.', 'choices': 'A, B', 'correctIndex': 'x'},
+      ]));
+      expect(qs.map((q) => q.prompt), contains('Name the valve.'));
+    });
+
+    test('a brace inside an unfinished string is not an element boundary', () {
+      const reply = '[{"prompt":"First?","acceptedAnswer":"one"},'
+          '{"prompt":"Second uses } in text and is cut';
+      final items = decodeQuizQuestionArray(reply);
+      expect(items, hasLength(1));
+      expect((items.single as Map)['prompt'], 'First?');
+    });
+
+    test('numeric answers compare by value and unit', () {
+      expect(answersMatch('0.50 in', '0.5 in'), isTrue);
+      expect(answersMatch('5 in', '0.5 in'), isFalse);
+      expect(answersMatch('0.5', '0.5 in'), isTrue);
+      expect(answersMatch('5 mW', '5 MW'), isFalse);
+      expect(answersMatch('-5 °C', '5 °C'), isFalse);
+      expect(answersMatch('mitochondria', 'Mitochondria'), isTrue);
+    });
+
+    test('inline-answer pages stay within the budget', () {
+      final passages = [
+        for (var i = 0; i < 8; i++)
+          SourcePassage(pageIndex: i, sentence: 'Q$i. Which valve?\nCorrect Answer: B. ${'x' * 5990}'),
+        const SourcePassage(pageIndex: 8, sentence: 'Answer Key\n1. B 2. C'),
+      ];
+      final pages = documentQuizPages(passages, maxChars: 20000);
+      final total = pages.fold<int>(0, (n, p) => n + p.text.length);
+      expect(total, lessThanOrEqualTo(20000));
+      expect(pages.map((p) => p.pageIndex), contains(8));
+    });
+  });
+
   group('parseDocumentQuizQuestions / truncation', () {
     final item = {
       'kind': 'shortAnswer',

@@ -245,8 +245,15 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       },
     );
     if (!mounted) return;
+    // A document quiz reads the worksheet's own numbers and units, so it
+    // needs the text with its case ("5 MW" is not "5 mW"); the search index
+    // is lower-cased.
+    final pageTexts = _config.origin == QuizOrigin.document
+        ? await service.pageTextsWithCase(widget.documentId, pagesToExtract)
+        : await service.pageTexts(widget.documentId);
+    if (!mounted) return;
     final passages = [
-      for (final page in await service.pageTexts(widget.documentId))
+      for (final page in pageTexts)
         if (pagesToExtract.contains(page.pageIndex))
           SourcePassage(pageIndex: page.pageIndex, sentence: page.text),
     ];
@@ -534,11 +541,14 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     final art = ref.read(identificationArtServiceProvider);
     if (!art.available || need <= 0) return const [];
     final mode = _config.identificationMode;
-    final textPages = [
+    // One bounded excerpt per page, used both to plan and to draw: the
+    // Worker checks each part against the text it is sent, so planning from
+    // more than that accepted parts it would then refuse.
+    final textPages = artSourceExcerpts([
       for (final p in passages)
         if (p.sentence.trim().length > 40)
           QuizSourcePage(pageIndex: p.pageIndex, text: p.sentence),
-    ];
+    ]);
     if (textPages.isEmpty) return const [];
     setState(() {
       _status = 'Choosing what to draw…';
@@ -564,7 +574,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
         _status = 'Drawing diagram ${i + 1} of ${concepts.length}…';
         _progress = 0.52 + 0.3 * i / concepts.length;
       });
-      ({int pageIndex, QuizHighlight box})? reference;
+      FigureRef? reference;
       for (final f in harvest.figures) {
         if (f.pageIndex == concept.pageIndex) {
           reference = f;
@@ -583,17 +593,15 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
         }
       }
       final text = textPages
-          .where((p) => p.pageIndex == concept.pageIndex)
-          .map((p) => p.text)
-          .join('\n');
+              .where((p) => p.pageIndex == concept.pageIndex)
+              .firstOrNull
+              ?.text ??
+          textPages.first.text;
       try {
         final drawn = await art.draw(
           concept: concept,
           mode: mode,
-          sourceText: (text.isEmpty ? textPages.first.text : text).substring(
-            0,
-            math.min(4000, (text.isEmpty ? textPages.first.text : text).length),
-          ),
+          sourceText: text,
           referenceImage: referenceImage,
           reference: reference,
           documentId: widget.documentId,
@@ -601,8 +609,12 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
         if (drawn != null) diagrams.add(drawn);
       } on AiGatewayException catch (e) {
         debugPrint('Diagram request refused: ${e.message}');
-        // Switched off or over today's cap: the next one would be too.
-        break;
+        // Switched off, signed out, over today's cap, or the account is
+        // gone: the next one would be refused too. Anything else (a part
+        // the Worker found unsupported, a bad reference) is about this
+        // concept only, so the next is still tried.
+        const requestWide = {401, 403, 410, 429, 503};
+        if (e.status == null || requestWide.contains(e.status)) break;
       } catch (e) {
         debugPrint('Diagram request failed: $e');
       }
@@ -978,7 +990,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
   QuizQuestion get _current => _questions[_index];
 
   void _pick(int choice) {
-    if (_revealed) return;
+    if (_revealed || _savedAttempt) return;
     final q = _current;
     final correct = choice == q.correctIndex;
     setState(() {
@@ -993,7 +1005,7 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
   }
 
   void _submitWritten() {
-    if (_revealed) return;
+    if (_revealed || _savedAttempt) return;
     final q = _current;
     final written = _shortAnswer.text.trim();
     setState(() {
@@ -1008,8 +1020,11 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
   }
 
   /// Records a graded identification answer (from the answer panel).
+  ///
+  /// Refused once the attempt is being saved: a grading reply arriving after
+  /// that would change the results screen but not the saved attempt.
   void _answerIdent(QuizAnswer answer) {
-    if (_revealed) return;
+    if (_revealed || _savedAttempt) return;
     setState(() {
       _answers[_index] = answer;
       _revealed = true;
@@ -1023,7 +1038,17 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     }
     final q = _current;
     if (q.ident case final item?) {
-      // Out of time: grade what is there, locally. No model call on a timer.
+      // Submitted with Check and still being graded: that answer counts, so
+      // wait (bounded) for its verdict rather than replacing it.
+      if (_identDraft.pending != null) {
+        final index = _index;
+        unawaited(_settlePendingIdent().then((answer) {
+          if (answer != null && mounted && _index == index) _answerIdent(answer);
+        }));
+        return;
+      }
+      // Out of time on an unsubmitted draft: grade what is there, locally.
+      // No model call on a timer.
       _answerIdent(answerFromParts(gradeDraft(item, _identDraft).parts));
       return;
     }
@@ -1065,10 +1090,36 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
     if (_config.perQuestionLimit != null) _armTimer();
   }
 
+  /// How long a timer waits for a submitted identification answer's grading.
+  static const _pendingGradeWait = Duration(seconds: 8);
+
+  /// The verdict of a submitted identification answer, or its local grade
+  /// if grading does not finish within [_pendingGradeWait]. Null when
+  /// nothing was submitted.
+  Future<QuizAnswer?> _settlePendingIdent() async {
+    final pending = _identDraft.pending;
+    final local = _identDraft.submittedLocal;
+    if (pending == null || local == null) return null;
+    try {
+      return await pending.timeout(_pendingGradeWait, onTimeout: () => local);
+    } catch (_) {
+      return local;
+    }
+  }
+
   Future<void> _finishQuiz() async {
     _timer?.cancel();
     if (!_savedAttempt && _questions.isNotEmpty) {
       _savedAttempt = true;
+      // From here answers are frozen (see [_answerIdent]). A submitted
+      // identification answer still being graded is settled first, so the
+      // saved attempt and the results screen score the same answers.
+      if (_index < _questions.length &&
+          !_answers.containsKey(_index) &&
+          _questions[_index].ident != null) {
+        final answer = await _settlePendingIdent();
+        if (answer != null) _answers[_index] = answer;
+      }
       final elapsed = _startedAt == null
           ? Duration.zero
           : DateTime.now().difference(_startedAt!);
@@ -2051,7 +2102,6 @@ class _TakingView extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = context.tokens;
     final tablet = _quizIsTablet(context);
-    final letters = const ['A', 'B', 'C', 'D', 'E'];
     final mm = timer.inMinutes.remainder(60).toString().padLeft(2, '0');
     final ss = timer.inSeconds.remainder(60).toString().padLeft(2, '0');
     return Align(
@@ -2160,7 +2210,8 @@ class _TakingView extends StatelessWidget {
             else if (question.choices.isNotEmpty)
               for (var i = 0; i < question.choices.length; i++)
                 _ChoiceTile(
-                  letter: letters[i],
+                  // From the index: a document quiz may carry six options.
+                  letter: String.fromCharCode(0x41 + i),
                   label: question.choices[i],
                   selected: answer?.choiceIndex == i,
                   revealed: revealed,

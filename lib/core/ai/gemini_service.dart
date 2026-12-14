@@ -330,13 +330,14 @@ REQUIRED
 - Fix grammar and word choice from the source.
 - All four MC options must be the same type of answer.
 - Scatter the right answer. correctIndex must vary across 0, 1, 2, and 3 in the set — never make every item A.
-- pageIndex is the page whose text states the accepted answer. Never cite a contributors list, TOC, or title page.
+- pageIndex is the page whose text states the accepted answer (for a problemSolving item, the page that gives the formula). Never cite a contributors list, TOC, or title page.
 - sourceQuote must appear verbatim on that page. It is checked against the file, and a quote that does not match is discarded.
-- acceptedAnswer must name the thing in the SOURCE'S OWN WORDS, not a synonym or a paraphrase. The app highlights that wording on the page for the student, so "lipoteichoic acid" works and "a cell-wall sugar polymer" does not. Keep the phrasing grammatical, but do not reword the term itself.
-- The highlight must cover the sentence that contains the accepted answer, not a nearby heading or author name.
+- Except for problemSolving items, acceptedAnswer must name the thing in the SOURCE'S OWN WORDS, not a synonym or a paraphrase. The app highlights that wording on the page for the student, so "lipoteichoic acid" works and "a cell-wall sugar polymer" does not. Keep the phrasing grammatical, but do not reword the term itself.
+- The highlight must cover the sentence that contains the accepted answer (for a problemSolving item, the formula line), not a nearby heading or author name.
 
 EXPLANATION — facts, not grading
-Write 2 short sentences of real facts about the topic: what it is, what it does, or how it differs from related structures.
+These rules are for every kind EXCEPT problemSolving. A problemSolving item uses new numbers, so the source holds its formula but not its answer: its sourceQuote is the formula line copied exactly (or ""), and its explanation is the worked solution in the format given under PROBLEM SOLVING, ending with "See page N." for the formula's page.
+For the other kinds, write 2 short sentences of real facts about the topic: what it is, what it does, or how it differs from related structures.
 Use Google Search to confirm well-known scientific or medical facts that support the source page. Never contradict the page. Never invent a dose, trial name, percentage, or statistic that is not on the page or in a standard reference.
 Do not mention "correct", "wrong options", "the answer", or "this statement is true/false".
 Contrast related facts in the same breath ("Lysosomes digest organelles; they do not make ATP") instead of saying an option is incorrect.
@@ -724,8 +725,8 @@ CALCULATION PROBLEMS
 - Solve each one yourself, step by step, before choosing an option. Check the arithmetic and the unit conversions twice.
 - The explanation is the worked solution described below. Write it for "ai" answers always, and for "document" answers too — the key says which option, the solution says why.
 - Keep the document's numbers exactly; these are the author's problems.
-- If your result does not exactly match any option, choose the closest one and say so in one line ("Closest option: 2.879 in; rounding of sin 10° explains the difference.").
-- If the options contain the same value twice, keep both as written; pick the first that matches.
+- When the document gives the answer ("answerSource": "document"), the document's option is the answer, whatever your result. Keep its letter and its option; if your calculation disagrees, say so in one line of the explanation ("Worked result: 2.879 in; the key gives 2.95 in.") — never move the answer to another option.
+- Only when the document gives NO answer ("answerSource": "ai"): if your result does not exactly match any option, choose the closest one and say so in one line ("Closest option: 2.879 in; rounding of sin 10° explains the difference."), and if the options contain the same value twice, keep both as written and pick the first that matches.
 
 $kWorkedSolutionFormat
 - Do not repeat the question. End with "See page N." where N is the page that holds the question.

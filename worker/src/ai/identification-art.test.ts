@@ -6,6 +6,8 @@ import {
   boxOverlap,
   buildArtPrompt,
   handleIdentificationArt,
+  normalizeTerm,
+  parseArtBody,
   validateArt,
   type ArtDeps,
 } from './identification-art';
@@ -22,19 +24,42 @@ import type { GatewayEnv } from './gateway';
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
 
+/** An R2 stand-in with etags and conditional puts, like the real one. */
 function fakeBucket() {
   const store = new Map<string, Uint8Array | string>();
+  const etags = new Map<string, string>();
+  let version = 0;
   const bucket = {
     head: async (key: string) => (store.has(key) ? {} : null),
     get: async (key: string) => {
       if (!store.has(key)) return null;
       const v = store.get(key)!;
       return {
+        etag: etags.get(key),
         json: async () => JSON.parse(typeof v === 'string' ? v : new TextDecoder().decode(v)),
       };
     },
-    put: async (key: string, body: Uint8Array | string) => {
+    put: async (
+      key: string,
+      body: Uint8Array | string,
+      options?: { onlyIf?: { etagMatches?: string } | Headers },
+    ) => {
+      // Yield, so concurrent requests interleave between read and write;
+      // the condition is then checked and applied in one step, as R2 does.
+      await Promise.resolve();
+      const cond = options?.onlyIf;
+      if (cond instanceof Headers) {
+        if (cond.get('If-None-Match') === '*' && store.has(key)) return null;
+      } else if (cond?.etagMatches !== undefined && etags.get(key) !== cond.etagMatches) {
+        return null;
+      }
       store.set(key, body);
+      etags.set(key, `v${++version}`);
+      return {};
+    },
+    delete: async (key: string) => {
+      store.delete(key);
+      etags.delete(key);
     },
   } as unknown as R2Bucket;
   return { store, bucket };
@@ -115,6 +140,48 @@ describe('answerSupported', () => {
   });
 });
 
+describe('normalizeTerm', () => {
+  // The same cases as `answerTokens` in the app (test/identification_test.dart):
+  // the two must agree, or a part the app plans is refused here.
+  it('folds plurals the way the app does', () => {
+    expect(normalizeTerm('arteries')).toBe('artery');
+    expect(normalizeTerm('artery')).toBe('artery');
+    expect(normalizeTerm('Vertebrae')).toBe('vertebra');
+    expect(normalizeTerm('nuclei')).toBe('nuclei');
+    expect(normalizeTerm('villus')).toBe('villus');
+    expect(normalizeTerm('pelvis')).toBe('pelvis');
+    expect(normalizeTerm('glasses')).toBe('glass');
+  });
+
+  it('keeps letters that tell labels apart, and folds accents', () => {
+    expect(normalizeTerm('α cells')).toBe('α cell');
+    expect(normalizeTerm('β cells')).not.toBe(normalizeTerm('α cells'));
+    expect(normalizeTerm('Gólgi body')).toBe('golgi body');
+  });
+
+  it('accepts a part the source names only in the plural', () => {
+    expect(answerSupported({ answer: 'artery' }, 'Blood leaves through the arteries.')).toBe(true);
+  });
+});
+
+describe('parseArtBody', () => {
+  it('refuses wrong types as a client error, not a crash', () => {
+    expect(() => parseArtBody({ concept: 'a cell', targets: 'nucleus' })).toThrow(/wrong type/);
+    expect(() => parseArtBody({ targets: [42] })).toThrow(/must be an object/);
+    expect(() => parseArtBody([])).toThrow(/JSON object/);
+  });
+
+  it('refuses too many parts before mapping them', () => {
+    const targets = Array.from({ length: 7 }, (_, i) => ({ answer: `p${i}` }));
+    expect(() => parseArtBody({ concept: 'x', targets })).toThrow(/At most/);
+  });
+
+  it('refuses an oversized reference before decoding it', () => {
+    const data = 'A'.repeat(600_000);
+    expect(() => parseArtBody({ reference: { data, mimeType: 'image/png' } })).toThrow(/too large/);
+  });
+});
+
 describe('buildArtPrompt', () => {
   const targets = [{ answer: 'nucleus' }, { answer: 'mitochondrion' }];
 
@@ -155,6 +222,13 @@ describe('validateArt', () => {
     });
     expect(v.issues).toEqual([]);
     expect(v.located.map((l) => l.answer)).toEqual(['nucleus', 'mitochondrion']);
+  });
+
+  it('treats an empty or hedged writing check as a failed check', () => {
+    for (const textAnswer of ['', 'I cannot tell.', 'maybe']) {
+      const v = validateArt({ targets: [{ answer: 'nucleus' }], boxes: [[a]], textAnswer });
+      expect(v.issues.join(' ')).toMatch(/could not be checked/);
+    }
   });
 
   it('flags writing in the picture', () => {
@@ -322,6 +396,69 @@ describe('handleIdentificationArt', () => {
     // A new day resets it.
     const tomorrow = deps(new FakeImages(), new FakeLocator(boxes), '2026-12-10');
     expect((await handleIdentificationArt(request(body), e, tomorrow)).status).toBe(200);
+  });
+
+  it('returns 400 for a malformed body or reference, not 500', async () => {
+    const { bucket } = fakeBucket();
+    const d = deps(new FakeImages(), new FakeLocator(boxes));
+    expect((await handleIdentificationArt(request({ ...body, targets: 'x' }), env(bucket), d)).status).toBe(400);
+    expect(
+      (
+        await handleIdentificationArt(
+          request({ ...body, reference: { data: '***not base64***', mimeType: 'image/png' } }),
+          env(bucket),
+          d,
+        )
+      ).status,
+    ).toBe(400);
+  });
+
+  it('refuses a deleted account before drawing anything', async () => {
+    const { bucket, store } = fakeBucket();
+    const images = new FakeImages();
+    const keys: string[] = [];
+    const tombstoned = {
+      ...bucket,
+      head: async (key: string) => {
+        keys.push(key);
+        return key.includes('user-1') ? {} : null;
+      },
+      get: bucket.get,
+      put: bucket.put,
+      delete: bucket.delete,
+    } as unknown as R2Bucket;
+    const res = await handleIdentificationArt(request(body), env(tombstoned), deps(images, new FakeLocator(boxes)));
+    expect(res.status).toBe(410);
+    expect(images.calls).toEqual([]);
+    expect([...store.keys()].some((k) => k.startsWith('users/'))).toBe(false);
+  });
+
+  it('two requests at the last slot cannot both draw', async () => {
+    const { bucket } = fakeBucket();
+    const e = env(bucket, { MAX_IMAGE_GENERATIONS_PER_USER: '1' });
+    const images = new FakeImages();
+    const d = deps(images, new FakeLocator(boxes));
+    const [a, b] = await Promise.all([
+      handleIdentificationArt(request(body), e, d),
+      handleIdentificationArt(request(body), e, d),
+    ]);
+    expect([a.status, b.status].sort()).toEqual([200, 429]);
+    expect(images.calls.length).toBe(1);
+  });
+
+  it('gives the slot back when nothing was drawn', async () => {
+    const { bucket } = fakeBucket();
+    const e = env(bucket, { MAX_IMAGE_GENERATIONS_PER_USER: '1' });
+    const failing: ImageProvider = {
+      name: 'workers-ai',
+      generate: async () => {
+        throw new Error('model unavailable');
+      },
+    };
+    expect((await handleIdentificationArt(request(body), e, deps(failing, new FakeLocator(boxes)))).status).toBe(502);
+    expect(
+      (await handleIdentificationArt(request(body), e, deps(new FakeImages(), new FakeLocator(boxes)))).status,
+    ).toBe(200);
   });
 
   it('labels its ledger rows with their own operation', () => {

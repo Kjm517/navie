@@ -43,6 +43,7 @@ import {
   deleteAuthUserAndData,
   listAdmins,
   upsertAdmin,
+  getAdminRole,
 } from './admins-db';
 import { deleteAdminAsOwner, findAuthUserById } from './neon-sql';
 import {
@@ -677,6 +678,39 @@ export async function handleAdmin(
           removedFromR2,
           error:
             'Removed the stored grant, but this uid is also in ADMIN_UIDS (worker env) and keeps admin access until it is removed from wrangler secrets.',
+        },
+        409,
+      );
+    }
+    // The admin Role set in Neon Console (Auth -> Users) also grants admin
+    // (public.is_admin), and no table row records it. Removing the row does
+    // not revoke it, so check what access is actually left before saying the
+    // member lost it.
+    let effective: string | null;
+    try {
+      effective = await getAdminRole(env, uid);
+    } catch (e) {
+      return json(
+        {
+          ok: false,
+          removedFromDb,
+          removedFromR2,
+          error:
+            `Removed the stored grant, but could not confirm the member has no other admin access: ${
+              e instanceof Error ? e.message : String(e)
+            }. They may still have admin access.`,
+        },
+        502,
+      );
+    }
+    if (effective === 'admin') {
+      return json(
+        {
+          ok: false,
+          removedFromDb,
+          removedFromR2,
+          error:
+            'Removed the stored grant, but this member has the admin Role in Neon Console and keeps admin access until it is changed there (Auth -> Users).',
         },
         409,
       );

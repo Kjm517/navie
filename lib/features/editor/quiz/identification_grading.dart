@@ -74,14 +74,24 @@ String _singular(String w) {
   return w;
 }
 
+final _nonWord = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
+
 /// Lower-cased words with articles, punctuation and plurals removed.
+///
+/// Letters outside a–z are kept, not stripped: "α cells" and "β cells" are
+/// different structures, and stripping both Greek letters graded one as the
+/// other. Common Latin diacritics are folded so "Golgi" matches "Gólgi".
+///
+/// The Worker's `normalizeTerm` (worker/src/ai/identification-art.ts) must
+/// stay in step with this: a part the app accepts as named in the source and
+/// the Worker then refuses stops the diagram.
 List<String> answerTokens(String raw) {
   var s = raw.toLowerCase().replaceAll('&', ' and ');
   final buf = StringBuffer();
   for (final ch in s.split('')) {
     buf.write(_diacritics[ch] ?? ch);
   }
-  s = buf.toString().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+  s = buf.toString().replaceAll(_nonWord, ' ').trim();
   if (s.isEmpty) return const [];
   return [
     for (final w in s.split(' '))
@@ -192,12 +202,20 @@ GradeVerdict gradeWrittenTarget(
     if (wTokens.length == fTokens.length && wTokens.containsAll(fTokens)) {
       return GradeVerdict.correct;
     }
-    final distance = editDistance(w, f);
-    if (distance <= spellingAllowance(f) &&
+    // Each edit changes the length by at most one, so a length gap past
+    // the allowance already rules the pair out — checked before the edit
+    // matrix is allocated, since the field takes pasted text of any length.
+    final allowance = spellingAllowance(f);
+    final distance = (w.length - f.length).abs() > allowance
+        ? allowance + 1
+        : editDistance(w, f);
+    if (distance <= allowance &&
         w.length >= 2 &&
         w.substring(0, 2) == f.substring(0, math.min(2, f.length)) &&
         !_isConfusable(w, f) &&
-        !others.any((o) => editDistance(w, o) <= distance)) {
+        !others.any(
+          (o) => (w.length - o.length).abs() <= distance && editDistance(w, o) <= distance,
+        )) {
       return GradeVerdict.correct;
     }
     if (wTokens.length < fTokens.length && fTokens.containsAll(wTokens)) {
@@ -214,9 +232,10 @@ GradeVerdict gradeWrittenTarget(
 
 /// Whether a tap at ([x], [y]) finds [target].
 ///
-/// A tap that lies squarely inside a *different* part, and not inside the
-/// asked one, is wrong even if it falls within the asked part's tolerance:
-/// slack is for an imprecise finger, not for the neighbouring structure.
+/// A tap that lies squarely inside a *different* part is wrong, even if it
+/// falls within the asked part's tolerance or where the two overlap: slack
+/// is for an imprecise finger, not for the neighbouring structure, and one
+/// ambiguous tap must not answer two parts.
 bool gradeTap(
   IdentificationItem item,
   IdentificationTarget target,
@@ -227,7 +246,8 @@ bool gradeTap(
   if (!target.region.hit(x, y, aspect: aspect, tolerance: item.tolerance)) {
     return false;
   }
-  if (target.region.hit(x, y, aspect: aspect)) return true;
+  // Squarely on another part too (two boxes may overlap a little): the tap
+  // is ambiguous, and must not earn the mark for both parts at once.
   for (final other in item.targets) {
     if (other.id == target.id) continue;
     if (other.region.hit(x, y, aspect: aspect)) return false;
@@ -295,9 +315,25 @@ class IdentificationDraft {
   /// The displayed image's width / height, for circle and tolerance tests.
   double aspect = 1;
 
+  /// The answer the student submitted with Check, while its grading (which
+  /// may ask the model) is still running. A timer running out then waits for
+  /// it instead of re-grading the draft and discarding the verdict.
+  Future<QuizAnswer>? pending;
+
+  /// The local grade of what was submitted, used if [pending] does not finish
+  /// in time.
+  QuizAnswer? submittedLocal;
+
+  void submit(QuizAnswer local, Future<QuizAnswer> grading) {
+    submittedLocal = local;
+    pending = grading;
+  }
+
   void clear() {
     written.clear();
     taps.clear();
+    pending = null;
+    submittedLocal = null;
   }
 }
 

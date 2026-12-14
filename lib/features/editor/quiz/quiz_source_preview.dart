@@ -552,7 +552,7 @@ class QuizAnswerOriginNote extends StatelessWidget {
           child: Text(
             fromDocument
                 ? 'ANSWER FROM YOUR DOCUMENT'
-                : 'NOT IN YOUR DOCUMENT · SOLVED BY AI, DOUBLE-CHECK IT',
+                : 'SOLVED BY AI · DOUBLE-CHECK IT',
             style: AppTokens.mono(
               size: tablet ? 12 : 10.5,
               color: fromDocument ? t.textMuted : t.premiumText,

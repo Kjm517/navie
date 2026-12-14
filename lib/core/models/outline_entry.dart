@@ -102,7 +102,14 @@ class OutlineNode {
     return next;
   }
 
-  /// If a parent id is selected, include every child id so the picker matches.
+  /// Normalises a stored selection for the picker and the page filter.
+  ///
+  /// The picker stores the whole subtree of every checked node, so a
+  /// chapter with one subsection unchecked is stored as the chapter id plus
+  /// the subsections still checked — and stays that way when reopened. A
+  /// node with children of which *none* is selected is a whole-chapter
+  /// selection (as older versions stored it: the parent id alone), and is
+  /// filled in with all of them.
   static Set<String> expandSelection(
     Set<String> selected, {
     required List<OutlineNode> roots,
@@ -110,7 +117,9 @@ class OutlineNode {
     final out = {...selected};
     void walk(List<OutlineNode> nodes) {
       for (final node in nodes) {
-        if (out.contains(node.id)) {
+        if (out.contains(node.id) &&
+            node.hasChildren &&
+            !node.subtreeIds.any((id) => id != node.id && out.contains(id))) {
           out.addAll(node.subtreeIds);
         }
         walk(node.children);
@@ -193,24 +202,36 @@ class OutlineNode {
     return (start, end);
   }
 
-  /// Union of [pageSpan]s for every selected id, including descendants when a
-  /// parent is checked.
+  /// The pages of every selected section.
+  ///
+  /// Each selected node contributes its *own* pages — up to where its first
+  /// child begins — and each selected child its own in turn. A whole chapter
+  /// (stored with all its descendants, see [expandSelection]) therefore
+  /// covers its whole span, while a chapter with one subsection unchecked
+  /// leaves that subsection's pages out, as the picker shows it.
   static Set<int> pagesForIds(
     Iterable<String> ids, {
     required List<OutlineNode> roots,
     required int pageCount,
   }) {
-    final wanted = ids.toSet();
+    final wanted = expandSelection(ids.toSet(), roots: roots);
     if (wanted.isEmpty || pageCount <= 0) return {};
     final pages = <int>{};
     void walk(List<OutlineNode> nodes) {
       for (final node in nodes) {
         if (wanted.contains(node.id)) {
-          final (start, end) = pageSpan(
+          var (start, end) = pageSpan(
             node,
             roots: roots,
             pageCount: pageCount,
           );
+          if (node.hasChildren) {
+            // The node's own pages run until its first child starts; the
+            // start page itself is kept (a chapter title page shared with
+            // its first section belongs to both).
+            final firstChild = node.children.first.pageIndex;
+            end = math.max(start, math.min(end, firstChild - 1));
+          }
           for (var p = start; p <= end; p++) {
             pages.add(p);
           }

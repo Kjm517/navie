@@ -268,6 +268,24 @@ void main() {
       expect(retake.ident, isNotNull);
       expect(retake.ident!.targets.map((t) => t.answer),
           q.ident!.targets.map((t) => t.answer));
+      // A controlled permutation: the retake's first use of the generator is
+      // the marker shuffle, so the same seed gives the expected mapping. It
+      // must differ from the original, or the retake did not renumber.
+      final expected = item().withShuffledMarkers(Random(1));
+      final markers = {for (final t in retake.ident!.targets) t.id: t.marker};
+      expect(markers, {for (final t in expected.targets) t.id: t.marker});
+      expect(markers, isNot({'a': 1, 'b': 2, 'c': 3}));
+    });
+
+    test('asked parts take the low numbers, so the figure has no gaps', () {
+      final i = item(asked: ['a', 'c']);
+      for (var seed = 0; seed < 8; seed++) {
+        final s = i.withShuffledMarkers(Random(seed));
+        expect({s.targetById('a')!.marker, s.targetById('c')!.marker}, {1, 2});
+        expect(s.targetById('b')!.marker, 3);
+      }
+      final plan = IdentificationPaintPlan.forItem(i, revealed: false);
+      expect(plan.markers.map((m) => m.number).toSet(), {1, 3});
     });
   });
 
@@ -290,6 +308,20 @@ void main() {
       expect(gradeWrittenTarget('golgi body', golgi), GradeVerdict.correct);
       expect(gradeWrittenTarget('ER', er), GradeVerdict.correct);
       expect(gradeWrittenTarget('endoplasmic reticulum', er), GradeVerdict.correct);
+    });
+
+    test('letters outside a-z still tell parts apart', () {
+      final alpha = target('al', 'α cells', const IdRect(x: 0, y: 0, w: 0.1, h: 0.1));
+      expect(gradeWrittenTarget('β cells', alpha), GradeVerdict.incorrect);
+      expect(gradeWrittenTarget('α cell', alpha), GradeVerdict.correct);
+      expect(normalizeAnswer('arteries'), 'artery');
+      expect(normalizeAnswer('Vertebrae'), 'vertebra');
+      expect(normalizeAnswer('Gólgi body'), 'golgi body');
+    });
+
+    test('a pasted wall of text is ruled out without an edit matrix', () {
+      final long = 'x' * 100000;
+      expect(gradeWrittenTarget(long, nucleus), GradeVerdict.incorrect);
     });
 
     test('plurals and word order', () {
@@ -585,6 +617,47 @@ void main() {
       expect(parseArtPlan('[{"concept": 3}]', pages), isEmpty);
     });
 
+    test('a malformed entry is skipped, not the whole plan', () {
+      final plan = parseArtPlan(
+        '[{"concept":"a thing","pageIndex":"two","parts":[{"answer":"Nucleus"},{"answer":"Mitochondria"}]},'
+        '{"concept":"an animal cell","pageIndex":2,"parts":[{"answer":"Nucleus"},{"answer":"Mitochondria"}]}]',
+        pages,
+      );
+      expect(plan.map((c) => c.concept), ['an animal cell']);
+    });
+
+    test('grounding uses the excerpt the draw will send', () {
+      final long = QuizSourcePage(
+        pageIndex: 5,
+        text: '${'Filler text about cells. ' * 200}The ribosome and the lysosome.',
+      );
+      final excerpts = artSourceExcerpts([long]);
+      expect(excerpts.single.text.length, kArtSourceChars);
+      final plan = parseArtPlan(
+        '[{"concept":"an organelle set","pageIndex":5,"parts":[{"answer":"Ribosome"},{"answer":"Lysosome"}]}]',
+        excerpts,
+      );
+      // Named only past the cut-off, so the Worker would refuse them.
+      expect(plan, isEmpty);
+    });
+
+    test('an unknown page index is grounded on the page that names the parts', () {
+      final plan = parseArtPlan(
+        '[{"concept":"an animal cell","pageIndex":40,"parts":[{"answer":"Nucleus"},{"answer":"Mitochondria"}]}]',
+        const [
+          QuizSourcePage(pageIndex: 1, text: 'Nothing relevant here at all.'),
+          ...pages,
+        ],
+      );
+      expect(plan.single.pageIndex, 2);
+    });
+
+    test('a box at the very edge is kept, not thrown', () {
+      final region = IdRegion.tryParse({'x': 0.9995, 'y': 0.2, 'w': 0.0005, 'h': 0.1});
+      expect(region, isNotNull);
+      expect(region!.bounds.right, lessThanOrEqualTo(1.0));
+    });
+
     const concept = ArtConcept(
       concept: 'an animal cell',
       pageIndex: 2,
@@ -739,6 +812,19 @@ void main() {
       expect(arrowTarget('FIGURE 3 A normal heart.'), isNull);
     });
 
+    test('a caption with two arrow groups names the group it asks about', () {
+      final t = arrowTarget(
+        'FIGURE 7 Muscle. Note the nuclei (black arrows) and the fibres (white arrows).',
+      )!;
+      expect(t.answer, 'nuclei');
+      expect(t.pointer, 'black arrows');
+      // Two groups the caption cannot tell apart: not asked at all.
+      expect(
+        arrowTarget('FIGURE 8 Note the nuclei (arrows) and the fibres (arrows).'),
+        isNull,
+      );
+    });
+
     test('an arrow question paints nothing and accepts the head noun', () {
       final q = arrowQuestion(
         5,
@@ -788,6 +874,15 @@ void main() {
       expect(texts, contains('Nutrient-binding protein'));
       expect(texts, isNot(contains('(porin')));
       expect(texts, isNot(contains('proteins)')));
+    });
+
+    test('runs on one baseline join left to right whichever sits higher', () {
+      final runs = [
+        PdfTextLine(text: 'protein', x: 0.40, y: 0.6200, w: 0.05, h: 0.012),
+        PdfTextLine(text: 'Carrier', x: 0.343, y: 0.6205, w: 0.052, h: 0.012),
+      ];
+      final texts = mergeStackedLabelLines(runs).map((x) => x.text).toList();
+      expect(texts, contains('Carrier protein'));
     });
 
     test('separate labels nearby stay separate', () {

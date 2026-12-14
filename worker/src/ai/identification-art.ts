@@ -80,15 +80,45 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-/** Lower-case words, plurals folded, for "does the source say this". */
+const DROP_WORDS = new Set(['the', 'a', 'an', 'of']);
+
+const DIACRITICS: Record<string, string> = {
+  á: 'a', à: 'a', â: 'a', ä: 'a', ã: 'a', å: 'a', æ: 'ae',
+  é: 'e', è: 'e', ê: 'e', ë: 'e', í: 'i', ì: 'i', î: 'i',
+  ï: 'i', ó: 'o', ò: 'o', ô: 'o', ö: 'o', õ: 'o', œ: 'oe',
+  ú: 'u', ù: 'u', û: 'u', ü: 'u', ñ: 'n', ç: 'c',
+};
+
+/** Plural to singular, by the same rules as the app's grader. */
+function singular(w: string): string {
+  if (w.length <= 3) return w;
+  if (w.endsWith('ies') && w.length > 4) return `${w.slice(0, -3)}y`;
+  if (w.endsWith('ae') && w.length > 4) return w.slice(0, -1);
+  if (/(sses|xes|ches|shes)$/.test(w)) return w.slice(0, -2);
+  if (w.endsWith('s') && !w.endsWith('ss') && !w.endsWith('us') && !w.endsWith('is')) {
+    return w.slice(0, -1);
+  }
+  return w;
+}
+
+/**
+ * Lower-case words, plurals folded, for "does the source say this".
+ *
+ * A port of `answerTokens` in lib/features/editor/quiz/identification_grading.dart,
+ * and it must stay one: the app plans diagrams with its own copy, and a part
+ * it accepts as named ("artery" on a page that says "arteries") that this
+ * then refuses stops the quiz's diagrams with a 422.
+ */
 export function normalizeTerm(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
+  const folded = [...s.toLowerCase().replace(/&/g, ' and ')]
+    .map((ch) => DIACRITICS[ch] ?? ch)
+    .join('');
+  return folded
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
     .split(' ')
-    .filter((w) => w && !['the', 'a', 'an', 'of'].includes(w))
-    .map((w) => (w.length > 3 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w))
+    .filter((w) => w && !DROP_WORDS.has(w))
+    .map(singular)
     .join(' ');
 }
 
@@ -170,8 +200,12 @@ export function validateArt(args: {
 }): ArtValidation {
   const issues: string[] = [];
   const located: LocatedTarget[] = [];
+  // Only an explicit "no" passes: an empty or hedged reply is a check that
+  // did not happen, not a clean picture.
   if (/^\s*yes\b/i.test(args.textAnswer)) {
     issues.push('The picture contains writing, which could give answers away.');
+  } else if (!/^\s*no\b/i.test(args.textAnswer)) {
+    issues.push('Whether the picture contains writing could not be checked.');
   }
   args.targets.forEach((target, i) => {
     const found = distinct(args.boxes[i] ?? []);
@@ -227,50 +261,233 @@ interface DayCount {
   users: Record<string, number>;
 }
 
-/**
- * Pictures drawn today, app-wide and for this user.
- *
- * Read from the usage ledger when D1 is bound. Without it — the default
- * wrangler.toml leaves D1 commented out — a small JSON counter in R2 keeps the
- * cap. It is not atomic, so two simultaneous requests can both pass at the
- * limit: acceptable for a cap whose purpose is to protect a free allowance,
- * not to bill anyone.
- */
-async function countToday(env: GatewayEnv, uid: string, day: string): Promise<{ total: number; mine: number }> {
-  if (env.AI_USAGE) {
-    const usage = new UsageStore(env.AI_USAGE);
-    await usage.ensureSchema();
-    const row = await env.AI_USAGE.prepare(
-      `SELECT COUNT(*) AS total,
-              SUM(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS mine
-         FROM ai_usage
-        WHERE operation = ? AND cached = 0
-          AND created_at >= datetime('now', 'start of day')`,
-    )
-      .bind(uid, ART_OPERATION)
-      .first<{ total: number; mine: number }>();
-    return { total: row?.total ?? 0, mine: row?.mine ?? 0 };
-  }
-  const object = await env.BUCKET.get(`ai-meta/art-count/${day}.json`);
-  const count = object ? ((await object.json()) as DayCount) : { total: 0, users: {} };
-  return { total: count.total ?? 0, mine: count.users?.[uid] ?? 0 };
+/** A held slot in today's allowance; released only if nothing was drawn. */
+export interface ArtAdmission {
+  release: () => Promise<void>;
 }
 
-async function countOne(env: GatewayEnv, uid: string, day: string): Promise<void> {
-  if (env.AI_USAGE) return; // the usage record below is the count
+export type AdmissionResult =
+  | { admitted: true; admission: ArtAdmission }
+  | { admitted: false; reason: 'app' | 'user' | 'busy' };
+
+const ADMISSION_SCHEMA = `CREATE TABLE IF NOT EXISTS ai_art_admissions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  day TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+/**
+ * Takes one slot of today's diagram allowance *before* any inference starts.
+ *
+ * The count is its own table rather than a query over `ai_usage`: the generic
+ * `/ai/generate` route writes whatever operation label its caller sends, so a
+ * caller could otherwise fill the shared diagram cap without drawing anything.
+ * Only this route writes here.
+ *
+ * With D1 the check and the insert are one statement, so two requests at the
+ * last slot cannot both get it. Without D1 — the default wrangler.toml leaves
+ * it commented out — a JSON counter in R2 is updated by compare-and-swap on
+ * its etag, so a concurrent update makes the loser re-read instead of
+ * overwriting it.
+ */
+export async function reserveArtSlot(
+  env: GatewayEnv,
+  uid: string,
+  day: string,
+  limits: { perDay: number; perUserPerDay: number },
+): Promise<AdmissionResult> {
+  if (env.AI_USAGE) {
+    const db = env.AI_USAGE;
+    await db.prepare(ADMISSION_SCHEMA).run();
+    const result = await db
+      .prepare(
+        `INSERT INTO ai_art_admissions (user_id, day)
+         SELECT ?, ?
+          WHERE (SELECT COUNT(*) FROM ai_art_admissions WHERE day = ?) < ?
+            AND (SELECT COUNT(*) FROM ai_art_admissions WHERE day = ? AND user_id = ?) < ?`,
+      )
+      .bind(uid, day, day, limits.perDay, day, uid, limits.perUserPerDay)
+      .run();
+    if ((result.meta?.changes ?? 0) === 0) {
+      const row = await db
+        .prepare('SELECT COUNT(*) AS total FROM ai_art_admissions WHERE day = ?')
+        .bind(day)
+        .first<{ total: number }>();
+      return { admitted: false, reason: (row?.total ?? 0) >= limits.perDay ? 'app' : 'user' };
+    }
+    const id = result.meta?.last_row_id;
+    return {
+      admitted: true,
+      admission: {
+        release: async () => {
+          if (id == null) return;
+          await db.prepare('DELETE FROM ai_art_admissions WHERE id = ?').bind(id).run();
+        },
+      },
+    };
+  }
+
   const key = `ai-meta/art-count/${day}.json`;
-  const object = await env.BUCKET.get(key);
-  const count = object ? ((await object.json()) as DayCount) : { total: 0, users: {} };
-  count.total = (count.total ?? 0) + 1;
-  count.users = count.users ?? {};
-  count.users[uid] = (count.users[uid] ?? 0) + 1;
-  await env.BUCKET.put(key, JSON.stringify(count), {
-    httpMetadata: { contentType: 'application/json' },
+  const admitted = await adjustR2Count(env.BUCKET, key, uid, (count) => {
+    if (count.total >= limits.perDay) return 'app';
+    if ((count.users[uid] ?? 0) >= limits.perUserPerDay) return 'user';
+    return 1;
   });
+  if (admitted !== true) return { admitted: false, reason: admitted };
+  return {
+    admitted: true,
+    admission: {
+      release: async () => {
+        await adjustR2Count(env.BUCKET, key, uid, () => -1);
+      },
+    },
+  };
+}
+
+const CAS_ATTEMPTS = 8;
+
+/**
+ * Read-modify-write of the R2 day counter, retried while another request
+ * changed it in between. [decide] returns the change to apply, or the reason
+ * to refuse.
+ */
+async function adjustR2Count(
+  bucket: R2Bucket,
+  key: string,
+  uid: string,
+  decide: (count: DayCount) => number | 'app' | 'user',
+): Promise<true | 'app' | 'user' | 'busy'> {
+  for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+    const object = await bucket.get(key);
+    const raw = object ? ((await object.json()) as Partial<DayCount>) : {};
+    const count: DayCount = { total: raw.total ?? 0, users: { ...(raw.users ?? {}) } };
+    const delta = decide(count);
+    if (typeof delta !== 'number') return delta;
+    count.total = Math.max(0, count.total + delta);
+    count.users[uid] = Math.max(0, (count.users[uid] ?? 0) + delta);
+    const written = await bucket.put(key, JSON.stringify(count), {
+      httpMetadata: { contentType: 'application/json' },
+      onlyIf: object ? { etagMatches: object.etag } : new Headers({ 'If-None-Match': '*' }),
+    });
+    if (written) return true;
+  }
+  return 'busy';
+}
+
+/** The whole request body may hold a reference figure, base64-encoded. */
+const MAX_BODY_BYTES = 600_000;
+/** Base64 of [MAX_REFERENCE_BYTES], plus room for a data: prefix. */
+const MAX_REFERENCE_CHARS = Math.ceil(MAX_REFERENCE_BYTES / 3) * 4 + 64;
+const MAX_SYNONYMS = 6;
+
+class BadRequest extends Error {
+  constructor(
+    message: string,
+    readonly status = 400,
+  ) {
+    super(message);
+  }
+}
+
+/** Reads the body, refusing it as soon as it passes [limit] bytes. */
+async function readBoundedText(request: Request, limit: number): Promise<string> {
+  const declared = Number(request.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    throw new BadRequest('The request is too large.', 413);
+  }
+  if (!request.body) return '';
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      throw new BadRequest('The request is too large.', 413);
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let offset = 0;
+  for (const c of chunks) {
+    all.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function optional<T>(v: unknown, check: (x: unknown) => x is T, field: string): T | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (!check(v)) throw new BadRequest(`"${field}" has the wrong type.`);
+  return v;
+}
+
+const isString = (x: unknown): x is string => typeof x === 'string';
+const isBool = (x: unknown): x is boolean => typeof x === 'boolean';
+const isNumber = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+const isArray = (x: unknown): x is unknown[] => Array.isArray(x);
+
+/**
+ * The parsed body, checked field by field before anything trusts its shape:
+ * a well-formed JSON body with the wrong types is the client's error (400),
+ * not the Worker's (500). Sizes are checked before any decoding or mapping.
+ */
+export function parseArtBody(raw: unknown): ArtBody {
+  if (!isRecord(raw)) throw new BadRequest('Body must be a JSON object.');
+  const targetsRaw = optional(raw.targets, isArray, 'targets') ?? [];
+  if (targetsRaw.length > MAX_TARGETS) {
+    throw new BadRequest(`At most ${MAX_TARGETS} parts per picture.`, 413);
+  }
+  const targets: ArtTarget[] = targetsRaw.map((t, i) => {
+    if (!isRecord(t)) throw new BadRequest(`"targets[${i}]" must be an object.`);
+    const synonyms = optional(t.synonyms, isArray, `targets[${i}].synonyms`) ?? [];
+    return {
+      answer: optional(t.answer, isString, `targets[${i}].answer`) ?? '',
+      synonyms: synonyms.slice(0, MAX_SYNONYMS * 2).filter(isString),
+    };
+  });
+  let reference: ArtBody['reference'];
+  const refRaw = optional(raw.reference, isRecord, 'reference');
+  if (refRaw) {
+    const data = optional(refRaw.data, isString, 'reference.data');
+    const mimeType = optional(refRaw.mimeType, isString, 'reference.mimeType');
+    if (data && data.length > MAX_REFERENCE_CHARS) {
+      throw new BadRequest('The reference figure is too large (send it under 512 px).', 413);
+    }
+    if (mimeType && !/^image\/(png|jpeg|webp)$/.test(mimeType)) {
+      throw new BadRequest('The reference figure must be PNG, JPEG or WebP.');
+    }
+    reference = { data, mimeType };
+  }
+  return {
+    documentId: optional(raw.documentId, isString, 'documentId') ?? null,
+    concept: optional(raw.concept, isString, 'concept'),
+    targets,
+    sourceText: optional(raw.sourceText, isString, 'sourceText'),
+    reference,
+    strict: optional(raw.strict, isBool, 'strict'),
+    seed: optional(raw.seed, isNumber, 'seed'),
+  };
 }
 
 function base64ToBytes(data: string): Uint8Array {
-  const bin = atob(data.replace(/^data:[^,]*,/, ''));
+  const payload = data.replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload) || payload.length % 4 === 1) {
+    throw new BadRequest('The reference figure is not valid base64.');
+  }
+  let bin: string;
+  try {
+    bin = atob(payload);
+  } catch {
+    throw new BadRequest('The reference figure is not valid base64.');
+  }
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
@@ -279,6 +496,8 @@ function base64ToBytes(data: string): Uint8Array {
 function cleanTerm(raw: unknown): string {
   return typeof raw === 'string' ? raw.trim().slice(0, MAX_TERM) : '';
 }
+
+const DELETED = { error: 'This account has been deleted.' };
 
 export async function handleIdentificationArt(
   request: Request,
@@ -290,27 +509,43 @@ export async function handleIdentificationArt(
   if (!settings.imageGeneration) {
     return json({ error: 'Diagram generation is turned off on this server.', disabled: true }, 403);
   }
+  // A deleted account's token stays valid until it expires. Refused here,
+  // before it can spend the shared allowance on a picture nobody will keep.
+  if (await isUserDeleted(env.BUCKET, uid)) return json(DELETED, 410);
 
   let body: ArtBody;
+  let reference: { bytes: Uint8Array; mimeType: string } | undefined;
   try {
-    body = (await request.json()) as ArtBody;
-  } catch {
-    return json({ error: 'Body must be JSON.' }, 400);
+    const text = await readBoundedText(request, MAX_BODY_BYTES);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new BadRequest('Body must be JSON.');
+    }
+    body = parseArtBody(parsed);
+    if (body.reference?.data && body.reference.mimeType) {
+      const bytes = base64ToBytes(body.reference.data);
+      if (bytes.length > MAX_REFERENCE_BYTES) {
+        throw new BadRequest('The reference figure is too large (send it under 512 px).', 413);
+      }
+      reference = { bytes, mimeType: body.reference.mimeType };
+    }
+  } catch (e) {
+    if (e instanceof BadRequest) return json({ error: e.message }, e.status);
+    throw e;
   }
 
   const concept = cleanTerm(body.concept);
   const targets: ArtTarget[] = (body.targets ?? [])
     .map((t) => ({
-      answer: cleanTerm(t?.answer),
-      synonyms: (t?.synonyms ?? []).map(cleanTerm).filter(Boolean).slice(0, 6),
+      answer: cleanTerm(t.answer),
+      synonyms: (t.synonyms ?? []).map(cleanTerm).filter(Boolean).slice(0, MAX_SYNONYMS),
     }))
     .filter((t) => t.answer.length > 0);
   const sourceText = (body.sourceText ?? '').slice(0, MAX_SOURCE_CHARS);
   if (!concept || targets.length === 0) {
     return json({ error: 'A concept and at least one part are required.' }, 400);
-  }
-  if (targets.length > MAX_TARGETS) {
-    return json({ error: `At most ${MAX_TARGETS} parts per picture.` }, 413);
   }
   const unsupported = targets.filter((t) => !answerSupported(t, sourceText));
   if (unsupported.length > 0) {
@@ -325,40 +560,30 @@ export async function handleIdentificationArt(
     );
   }
 
-  let reference: { bytes: Uint8Array; mimeType: string } | undefined;
-  if (body.reference?.data && body.reference.mimeType) {
-    const bytes = base64ToBytes(body.reference.data);
-    if (bytes.length > MAX_REFERENCE_BYTES) {
-      return json({ error: 'The reference figure is too large (send it under 512 px).' }, 413);
-    }
-    reference = { bytes, mimeType: body.reference.mimeType };
-  }
-
-  const day = deps.today();
-  const counts = await countToday(env, uid, day);
-  if (counts.total >= settings.imageLimits.perDay) {
-    return json(
-      {
-        error: "Today's diagram allowance for the app is used up. Try again tomorrow.",
-        budgetExceeded: true,
-      },
-      429,
-    );
-  }
-  if (counts.mine >= settings.imageLimits.perUserPerDay) {
-    return json(
-      {
-        error: `Daily limit of ${settings.imageLimits.perUserPerDay} generated diagrams reached. Try again tomorrow.`,
-        budgetExceeded: true,
-      },
-      429,
-    );
-  }
-
   const images = deps.images(env);
   const locator = deps.locator(env);
   if (!images || !locator) {
     return json({ error: 'Workers AI is not bound on this server.' }, 503);
+  }
+
+  // The slot is held before inference starts, so two requests at the limit
+  // cannot both draw, and a draw whose storage later fails still counts.
+  const day = deps.today();
+  const slot = await reserveArtSlot(env, uid, day, settings.imageLimits);
+  if (!slot.admitted) {
+    if (slot.reason === 'busy') {
+      return json({ error: 'Too many diagrams are being drawn right now. Try again shortly.' }, 503);
+    }
+    return json(
+      {
+        error:
+          slot.reason === 'app'
+            ? "Today's diagram allowance for the app is used up. Try again tomorrow."
+            : `Daily limit of ${settings.imageLimits.perUserPerDay} generated diagrams reached. Try again tomorrow.`,
+        budgetExceeded: true,
+      },
+      429,
+    );
   }
 
   const model = reference ? settings.imageModel : settings.imageModelTextOnly;
@@ -379,11 +604,34 @@ export async function handleIdentificationArt(
       seed: typeof body.seed === 'number' ? body.seed : undefined,
     });
   } catch (e) {
+    // Nothing was drawn, so the slot goes back.
+    await slot.admission.release();
     const message = e instanceof Error ? e.message : String(e);
     return json({ error: message }, e instanceof AiQuotaError ? 429 : 502);
   }
-  // Counted as soon as it is spent, whether or not it passes.
-  await countOne(env, uid, day);
+
+  const neurons =
+    imageNeurons(model, ART_SIZE, ART_SIZE, !!reference) +
+    (locator.neurons || (targets.length + 1) * LOCATOR_NEURONS_PER_CALL);
+  // Recorded as soon as the picture exists: validation or storage failing
+  // below does not un-spend it.
+  if (env.AI_USAGE) {
+    const usage = new UsageStore(env.AI_USAGE);
+    await usage.ensureSchema();
+    await usage.record({
+      userId: uid,
+      documentId: body.documentId ?? null,
+      operation: ART_OPERATION,
+      provider: picture.provider,
+      model: picture.model,
+      inputTokens: 0,
+      outputTokens: 0,
+      images: 1,
+      // Inside the Workers AI daily allowance; the cap above keeps it there.
+      usd: 0,
+      cached: false,
+    });
+  }
 
   let validation: ArtValidation;
   try {
@@ -407,32 +655,18 @@ export async function handleIdentificationArt(
   const ext = picture.mimeType === 'image/jpeg' ? 'jpg' : picture.mimeType === 'image/webp' ? 'webp' : 'png';
   const key = `quiz-art/${hash}.${ext}`;
   // Under the user's own prefix, so the existing GET /file serves it and an
-  // account purge removes it with everything else.
-  if (!(await isUserDeleted(env.BUCKET, uid))) {
-    await env.BUCKET.put(`users/${uid}/${key}`, picture.bytes, {
-      httpMetadata: { contentType: picture.mimeType },
-    });
-  }
-
-  const neurons =
-    imageNeurons(model, ART_SIZE, ART_SIZE, !!reference) +
-    (locator.neurons || (targets.length + 1) * LOCATOR_NEURONS_PER_CALL);
-  if (env.AI_USAGE) {
-    const usage = new UsageStore(env.AI_USAGE);
-    await usage.ensureSchema();
-    await usage.record({
-      userId: uid,
-      documentId: body.documentId ?? null,
-      operation: ART_OPERATION,
-      provider: picture.provider,
-      model: picture.model,
-      inputTokens: 0,
-      outputTokens: 0,
-      images: 1,
-      // Inside the Workers AI daily allowance; the cap above keeps it there.
-      usd: 0,
-      cached: false,
-    });
+  // account purge removes it with everything else. A deletion that landed
+  // during inference is refused rather than answered with a key that was
+  // never stored, and one that raced the write has the write undone, as the
+  // file routes do.
+  const objectKey = `users/${uid}/${key}`;
+  if (await isUserDeleted(env.BUCKET, uid)) return json(DELETED, 410);
+  await env.BUCKET.put(objectKey, picture.bytes, {
+    httpMetadata: { contentType: picture.mimeType },
+  });
+  if (await isUserDeleted(env.BUCKET, uid)) {
+    await env.BUCKET.delete(objectKey);
+    return json(DELETED, 410);
   }
 
   return json({
@@ -447,4 +681,3 @@ export async function handleIdentificationArt(
     neurons,
   });
 }
-

@@ -28,6 +28,8 @@ class IdentificationView extends ConsumerStatefulWidget {
     this.onTap,
     this.onAspect,
     this.showOriginal = false,
+    this.originalCovers,
+    this.onLoaded,
   });
 
   final String documentId;
@@ -48,6 +50,14 @@ class IdentificationView extends ConsumerStatefulWidget {
   /// picture — the comparison half of the self-check.
   final bool showOriginal;
 
+  /// Label boxes to cover on the original, in its crop's 0–1 space, when
+  /// they differ from the item's own covers (a generated item has none of the
+  /// PDF figure's). Null uses [IdentificationImage.covers].
+  final List<IdRegion>? originalCovers;
+
+  /// Called after each load with whether a picture is now shown.
+  final ValueChanged<bool>? onLoaded;
+
   @override
   ConsumerState<IdentificationView> createState() => _IdentificationViewState();
 }
@@ -58,6 +68,14 @@ class _IdentificationViewState extends ConsumerState<IdentificationView> {
   /// The part of [_image] that is the picture, in its pixels.
   Rect? _src;
   bool _loading = true;
+
+  /// Whether [_image] is the original figure. Painting follows what was
+  /// actually loaded, not the toggle: during a switch the toggle has moved
+  /// on while the old picture is still on screen.
+  bool _imageIsOriginal = false;
+
+  /// Bumped per load; a load finishing after a newer one started is dropped.
+  int _request = 0;
 
   /// Per cover, the paper colour around it, so a blank reads as an empty
   /// label slot on the figure rather than a dark box stamped over it.
@@ -81,51 +99,70 @@ class _IdentificationViewState extends ConsumerState<IdentificationView> {
   }
 
   Future<void> _load() async {
+    final request = ++_request;
     final image = widget.item.image;
+    final original = widget.showOriginal || !image.isGenerated;
+    final covers = widget.showOriginal
+        ? (widget.originalCovers ?? image.covers)
+        : image.covers;
     ui.Image? decoded;
     Rect? src;
-    if (image.isGenerated && !widget.showOriginal) {
-      final bytes = await ref
-          .read(identificationArtServiceProvider)
-          .imageBytes(image.assetKey!);
-      if (bytes != null) {
-        final codec = await ui.instantiateImageCodec(bytes);
-        decoded = (await codec.getNextFrame()).image;
-        src = Rect.fromLTWH(0, 0, decoded.width.toDouble(), decoded.height.toDouble());
-      }
-    } else {
-      final pages =
-          await ref.read(pageRepositoryProvider).getPages(widget.documentId);
-      NotePage? page;
-      for (final row in pages) {
-        if (row.pageIndex == image.pageIndex) page = row;
-      }
-      if (page != null && mounted) {
-        final dpr = MediaQuery.devicePixelRatioOf(context);
-        final width = MediaQuery.sizeOf(context).width;
-        final cropW = image.crop[2].clamp(0.05, 1.0);
-        // Capped: a page is decoded whole, and on web that texture is GPU
-        // memory; too many of them lose the WebGL context (white flashes).
-        final target = (width * dpr / cropW).clamp(900.0, 2400.0);
-        decoded = await ref
-            .read(pageBackgroundServiceProvider)
-            .loadThumbnail(page, targetWidth: target);
-        if (decoded != null) {
-          final c = image.crop;
-          src = Rect.fromLTWH(
-            c[0] * decoded.width,
-            c[1] * decoded.height,
-            c[2] * decoded.width,
-            c[3] * decoded.height,
-          );
+    List<Color>? colours;
+    try {
+      if (!original) {
+        final bytes = await ref
+            .read(identificationArtServiceProvider)
+            .imageBytes(image.assetKey!);
+        if (bytes != null) {
+          final codec = await ui.instantiateImageCodec(bytes);
+          try {
+            decoded = (await codec.getNextFrame()).image;
+          } finally {
+            codec.dispose();
+          }
+          src = Rect.fromLTWH(0, 0, decoded.width.toDouble(), decoded.height.toDouble());
+        }
+      } else {
+        final pages =
+            await ref.read(pageRepositoryProvider).getPages(widget.documentId);
+        NotePage? page;
+        for (final row in pages) {
+          if (row.pageIndex == image.pageIndex) page = row;
+        }
+        if (page != null && mounted) {
+          final dpr = MediaQuery.devicePixelRatioOf(context);
+          final width = MediaQuery.sizeOf(context).width;
+          final cropW = image.crop[2].clamp(0.05, 1.0);
+          // Capped: a page is decoded whole, and on web that texture is GPU
+          // memory; too many of them lose the WebGL context (white flashes).
+          final target = (width * dpr / cropW).clamp(900.0, 2400.0);
+          decoded = await ref
+              .read(pageBackgroundServiceProvider)
+              .loadThumbnail(page, targetWidth: target);
+          if (decoded != null) {
+            final c = image.crop;
+            src = Rect.fromLTWH(
+              c[0] * decoded.width,
+              c[1] * decoded.height,
+              c[2] * decoded.width,
+              c[3] * decoded.height,
+            );
+          }
         }
       }
+      if (decoded != null && src != null && covers.isNotEmpty) {
+        colours = await _sampleCoverColours(decoded, src, covers);
+      }
+    } catch (e) {
+      // A dropped connection or an undecodable file: show "unavailable"
+      // rather than a spinner that never stops.
+      debugPrint('Identification figure failed to load: $e');
+      decoded?.dispose();
+      decoded = null;
+      src = null;
+      colours = null;
     }
-    List<Color>? colours;
-    if (decoded != null && src != null && image.covers.isNotEmpty) {
-      colours = await _sampleCoverColours(decoded, src, image.covers);
-    }
-    if (!mounted) {
+    if (!mounted || request != _request) {
       decoded?.dispose();
       return;
     }
@@ -134,8 +171,10 @@ class _IdentificationViewState extends ConsumerState<IdentificationView> {
       _image = decoded;
       _src = src;
       _coverColours = colours;
+      _imageIsOriginal = widget.showOriginal;
       _loading = false;
     });
+    widget.onLoaded?.call(decoded != null);
     if (src != null && src.height > 0) widget.onAspect?.call(src.width / src.height);
   }
 
@@ -256,9 +295,10 @@ class _IdentificationViewState extends ConsumerState<IdentificationView> {
                             image: image,
                             src: _src!,
                             dest: dest,
-                            plan: widget.showOriginal
+                            plan: _imageIsOriginal
                                 ? IdentificationPaintPlan(
-                                    covers: widget.item.image.covers,
+                                    covers: widget.originalCovers ??
+                                        widget.item.image.covers,
                                     markers: const [],
                                     answerRegions: const [],
                                     labels: const [],
@@ -267,7 +307,7 @@ class _IdentificationViewState extends ConsumerState<IdentificationView> {
                                     widget.item,
                                     revealed: widget.revealed,
                                   ),
-                            taps: widget.showOriginal ? const [] : widget.taps,
+                            taps: _imageIsOriginal ? const [] : widget.taps,
                             coverColours: _coverColours,
                             marker: t.premium,
                             markerOn: t.premiumOn,
