@@ -205,6 +205,22 @@ void main() {
       final next = OutlineNode.expandSelection({'0'}, roots: tree);
       expect(next, {'0', '0.0', '0.1', '0.2'});
     });
+
+    test('an unchecked subsection stays unchecked and out of the pages', () {
+      final all = OutlineNode.toggleSubtree({}, tree.first);
+      final partial = OutlineNode.toggleSubtree(all, tree.first.children[1]);
+      expect(partial, {'0', '0.0', '0.2'});
+      // Reopening the picker keeps it unchecked.
+      expect(OutlineNode.expandSelection(partial, roots: tree), partial);
+      final pages = OutlineNode.pagesForIds(partial, roots: tree, pageCount: 60);
+      expect(pages.contains(55), isFalse);
+      expect(pages, containsAll([54, 56, 57, 58, 59]));
+      // The whole chapter still covers every page.
+      expect(
+        OutlineNode.pagesForIds(all, roots: tree, pageCount: 60),
+        {54, 55, 56, 57, 58, 59},
+      );
+    });
   });
 
   group('OutlineNode.chapterForPage', () {

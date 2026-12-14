@@ -33,10 +33,16 @@ class QuizHistoryRecord {
   /// False when the quiz was generated but never finished.
   final bool completed;
 
-  int get percent =>
-      !completed || questionCount == 0
-          ? 0
-          : (correctCount * 100 / questionCount).round();
+  /// The score, partial credit included — the same sum the results screen
+  /// shows. [correctCount] counts only fully correct questions, so scoring
+  /// from it showed 50% on reopening an attempt that had just shown 75%.
+  int get percent {
+    if (!completed || questionCount == 0) return 0;
+    final points = answers.isEmpty
+        ? correctCount.toDouble()
+        : answers.fold<double>(0, (n, a) => n + (a?.points ?? 0));
+    return (points * 100 / questionCount).round();
+  }
 
   int get missedCount => questionCount - correctCount;
 

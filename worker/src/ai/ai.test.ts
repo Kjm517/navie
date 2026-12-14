@@ -5,6 +5,7 @@ import { actualCost, estimateCost, priceFor, UNKNOWN_MODEL_PRICE } from './prici
 import {
   AiQuotaError,
   AiUnavailableError,
+  WorkersAiProvider,
   type AiProvider,
 } from './provider';
 import { aiSettings, candidates, runWithFallback, type AiEnv } from './router';
@@ -361,5 +362,38 @@ describe('budget', () => {
     const vision = await store.check('u', limits, 0.001, true);
     expect(vision.allowed).toBe(false);
     if (!vision.allowed) expect(vision.reason).toContain('diagram');
+  });
+});
+
+describe('WorkersAiProvider', () => {
+  const image = { data: btoa('img'), mimeType: 'image/png' };
+
+  it('refuses several images so the chain falls through to Gemini', async () => {
+    const run = vi.fn();
+    const provider = new WorkersAiProvider({ run });
+    await expect(
+      provider.generate('free/@cf/meta/llama-3.2-11b-vision-instruct', {
+        prompt: 'quiz',
+        images: [image, image],
+        maxOutputTokens: 16384,
+      }),
+    ).rejects.toBeInstanceOf(AiUnavailableError);
+    // Refused before the call: a one-page answer to a twelve-page request
+    // would have looked like a success.
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('passes max_tokens with an image, not only for text', async () => {
+    const run = vi.fn().mockResolvedValue({ response: '[]' });
+    const provider = new WorkersAiProvider({ run });
+    await provider.generate('free/@cf/meta/llama-3.2-11b-vision-instruct', {
+      prompt: 'quiz',
+      images: [image],
+      maxOutputTokens: 4096,
+    });
+    expect(run).toHaveBeenCalledWith(
+      '@cf/meta/llama-3.2-11b-vision-instruct',
+      expect.objectContaining({ max_tokens: 4096 }),
+    );
   });
 });

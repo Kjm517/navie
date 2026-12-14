@@ -111,6 +111,77 @@ class AiGatewayClient {
     );
   }
 
+  /// Draws one label-free identification diagram and checks it on the server.
+  ///
+  /// Returns the server's JSON: `ok`, `key` (under the user's R2 prefix),
+  /// located `targets`, and `issues` when a check failed. Throws on refusal
+  /// (switched off, over the daily cap, a part the source does not name).
+  Future<Map<String, dynamic>> identificationArt({
+    required String concept,
+    required List<Map<String, dynamic>> targets,
+    required String sourceText,
+    AiGatewayImage? reference,
+    bool strict = false,
+    String? documentId,
+  }) async {
+    if (!configured) {
+      throw const AiGatewayException('AI is not configured on this build.');
+    }
+    final token = await neonAccessToken();
+    if (token == null) {
+      throw const AiGatewayException('Sign in to generate diagrams.');
+    }
+    final response = await _client.post(
+      Uri.parse('$_endpoint/ai/identification-art'),
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $token',
+      },
+      body: jsonEncode({
+        'concept': concept,
+        'targets': targets,
+        'sourceText': sourceText,
+        'strict': strict,
+        'documentId': ?documentId,
+        if (reference != null)
+          'reference': {
+            'data': base64Encode(reference.bytes),
+            'mimeType': reference.mimeType,
+          },
+      }),
+    );
+    Map<String, dynamic> body;
+    try {
+      final decoded = jsonDecode(response.body);
+      body = decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
+    } catch (_) {
+      body = <String, dynamic>{};
+    }
+    if (response.statusCode >= 400) {
+      throw AiGatewayException(
+        body['error'] as String? ??
+            'Diagram request failed (${response.statusCode}).',
+        code: response.statusCode == 429 ? budgetExceededCode : null,
+        status: response.statusCode,
+      );
+    }
+    return body;
+  }
+
+  /// Bytes of a file under the caller's own R2 prefix (e.g. a generated
+  /// diagram). Null when it is missing or the request fails.
+  Future<Uint8List?> fetchFile(String key) async {
+    if (!configured) return null;
+    final token = await neonAccessToken();
+    if (token == null) return null;
+    final response = await _client.get(
+      Uri.parse('$_endpoint/file').replace(queryParameters: {'key': key}),
+      headers: {'Authorization': 'Bearer $token'},
+    );
+    if (response.statusCode != 200) return null;
+    return response.bodyBytes;
+  }
+
   /// Month-to-date spend and, more usefully, the cache hit rate.
   Future<Map<String, dynamic>?> usage() async {
     if (!configured) return null;
@@ -152,12 +223,16 @@ class AiGatewayResult {
 }
 
 class AiGatewayException implements Exception {
-  const AiGatewayException(this.message, {this.code});
+  const AiGatewayException(this.message, {this.code, this.status});
 
   final String message;
 
   /// [AiGatewayClient.budgetExceededCode] when the server stopped on cost.
   final String? code;
+
+  /// The HTTP status, when the server answered. Null for a refusal made
+  /// before any request (no endpoint, not signed in).
+  final int? status;
 
   bool get isBudget => code == AiGatewayClient.budgetExceededCode;
 

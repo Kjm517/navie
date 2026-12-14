@@ -22,7 +22,7 @@ class AdminConsoleGate extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     if (!neonReady || !adminNeonReady) {
       return const Scaffold(
-        body: Center(child: Text('Admin console requires Supabase sign-in.')),
+        body: Center(child: Text('Admin console requires Neon sign-in (see .env.example).')),
       );
     }
 
@@ -82,7 +82,8 @@ class AdminConsoleGate extends ConsumerWidget {
                   const SizedBox(height: 8),
                   Text(
                     'Staff sign-in is separate from the Notably app account. '
-                    'Add this uid to public.admins in Supabase.',
+                    'Set its Role to admin in Neon Console → Auth → Users, '
+                    'or add this uid to public.admins (neon/schema.sql).',
                     textAlign: TextAlign.center,
                     style: TextStyle(fontSize: 12, color: t.textFaint, height: 1.4),
                   ),

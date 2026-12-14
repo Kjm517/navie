@@ -43,6 +43,7 @@ import {
   deleteAuthUserAndData,
   listAdmins,
   upsertAdmin,
+  getAdminRole,
 } from './admins-db';
 import { deleteAdminAsOwner, findAuthUserById } from './neon-sql';
 import {
@@ -647,18 +648,19 @@ export async function handleAdmin(
       );
     }
     const stillBootstrap = parseAdminUids(env.ADMIN_UIDS).has(uid);
-    if (!removedFromDb && !removedFromR2) {
-      if (stillBootstrap) {
-        return json(
-          {
-            error:
-              'This uid is only in ADMIN_UIDS (worker env). Remove it from wrangler secrets, not here.',
-          },
-          400,
-        );
-      }
-      return json({ error: 'Member not found.' }, 404);
+    const alreadyAbsent = !removedFromDb && !removedFromR2;
+    if (alreadyAbsent && stillBootstrap) {
+      return json(
+        {
+          error:
+            'This uid is only in ADMIN_UIDS (worker env). Remove it from wrangler secrets, not here.',
+        },
+        400,
+      );
     }
+    // No stored grant left is not the end of it: a retry after a failed
+    // confirmation below lands here, with the grants already gone, and must
+    // still reach the effective-role check rather than stop at "not found".
     if (removedFromDb) {
       await appendAudit(env.BUCKET, {
         actorUid: actor.uid,
@@ -681,7 +683,40 @@ export async function handleAdmin(
         409,
       );
     }
-    return json({ ok: true });
+    // The admin Role set in Neon Console (Auth -> Users) also grants admin
+    // (public.is_admin), and no table row records it. Removing the row does
+    // not revoke it, so check what access is actually left before saying the
+    // member lost it.
+    let effective: string | null;
+    try {
+      effective = await getAdminRole(env, uid);
+    } catch (e) {
+      return json(
+        {
+          ok: false,
+          removedFromDb,
+          removedFromR2,
+          error:
+            `Removed the stored grant, but could not confirm the member has no other admin access: ${
+              e instanceof Error ? e.message : String(e)
+            }. They may still have admin access.`,
+        },
+        502,
+      );
+    }
+    if (effective === 'admin') {
+      return json(
+        {
+          ok: false,
+          removedFromDb,
+          removedFromR2,
+          error:
+            'Removed the stored grant, but this member has the admin Role in Neon Console and keeps admin access until it is changed there (Auth -> Users).',
+        },
+        409,
+      );
+    }
+    return json(alreadyAbsent ? { ok: true, alreadyRemoved: true } : { ok: true });
   }
 
   // ---- Audit log --------------------------------------------------

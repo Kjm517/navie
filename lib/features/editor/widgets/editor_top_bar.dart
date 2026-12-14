@@ -383,6 +383,7 @@ class EditorTopBar extends ConsumerWidget implements PreferredSizeWidget {
             ? context.tokens.textFaint
             : context.tokens.premiumText,
       ),
+      ?_flashcardsIcon(context, ref),
       SyncIndicator(color: context.tokens.textSecondary),
       if (compact) ...[
         // Bookmark/export/settings stay in More so the title row fits iPad
@@ -402,15 +403,8 @@ class EditorTopBar extends ConsumerWidget implements PreferredSizeWidget {
           onToggleReadingMode: onToggleReadingMode,
           onQuiz: onQuiz,
           quizLocked: quizLocked,
-          onFlashcards: onFlashcards,
         ),
       ] else ...[
-        if (onFlashcards != null)
-          _BarIcon(
-            icon: Icons.style_rounded,
-            tooltip: 'Make flashcards',
-            onPressed: onFlashcards!,
-          ),
         _BarIcon(
           icon: bookmarked
               ? Icons.bookmark_rounded
@@ -438,6 +432,24 @@ class EditorTopBar extends ConsumerWidget implements PreferredSizeWidget {
     ];
   }
 
+  /// Flash cards sit beside Quiz on every layout: both are "study this
+  /// document", and hiding one in More made it look missing. Null when the
+  /// host gave no handler. Faint once the deck allowance is used up, the way
+  /// Quiz is, but still tappable so the generator can explain the limit.
+  Widget? _flashcardsIcon(BuildContext context, WidgetRef ref) {
+    final open = onFlashcards;
+    if (open == null) return null;
+    final locked = ref.watch(flashcardDeckLimitReachedProvider);
+    return _BarIcon(
+      icon: Icons.style_rounded,
+      tooltip: locked
+          ? 'Your flashcards — new-deck limit reached'
+          : 'Make flashcards from this document',
+      onPressed: open,
+      color: locked ? context.tokens.textFaint : context.tokens.premiumText,
+    );
+  }
+
   /// iOS phone header — search & sync by default; undo/redo when drawing.
   List<Widget> _phoneTrailing(BuildContext context, WidgetRef ref) {
     final state = ref.watch(editorControllerProvider(documentId));
@@ -463,6 +475,7 @@ class EditorTopBar extends ConsumerWidget implements PreferredSizeWidget {
               ? context.tokens.textFaint
               : context.tokens.premiumText,
         ),
+        ?_flashcardsIcon(context, ref),
         SyncIndicator(color: context.tokens.textSecondary),
       ],
       _OverflowMenu(
@@ -478,9 +491,6 @@ class EditorTopBar extends ConsumerWidget implements PreferredSizeWidget {
         readingMode: readingMode,
         onToggleReadingMode: onToggleReadingMode,
         horizontalIcon: true,
-        // Phones and portrait tablets have no other way in: without this the
-        // feature simply did not exist on them.
-        onFlashcards: onFlashcards,
       ),
     ];
   }
@@ -1502,7 +1512,6 @@ class _OverflowMenu extends StatelessWidget {
     this.onToggleSidebar,
     this.onQuiz,
     this.quizLocked = false,
-    this.onFlashcards,
     this.onMoreTools,
   });
 
@@ -1518,7 +1527,6 @@ class _OverflowMenu extends StatelessWidget {
   final VoidCallback? onToggleSidebar;
   final VoidCallback? onQuiz;
   final bool quizLocked;
-  final VoidCallback? onFlashcards;
   final VoidCallback? onMoreTools;
 
   @override
@@ -1544,8 +1552,6 @@ class _OverflowMenu extends StatelessWidget {
             onToggleReadingMode?.call();
           case 5:
             onQuiz?.call();
-          case 7:
-            onFlashcards?.call();
           case 6:
             onMoreTools?.call();
         }
@@ -1612,16 +1618,6 @@ class _OverflowMenu extends StatelessWidget {
                     ? 'Upgrade for more quizzes'
                     : 'Quiz from document',
               ),
-            ),
-          ),
-        if (onFlashcards != null)
-          PopupMenuItem(
-            value: 7,
-            child: const ListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              leading: Icon(Icons.style_rounded),
-              title: Text('Make flashcards'),
             ),
           ),
         if (onMoreTools != null)

@@ -151,6 +151,10 @@ class _EditorState extends ConsumerState<_Editor> {
   String _prepareLabel = 'Opening…';
   double _prepareFraction = 0;
 
+  /// Pause stops sync, so it is offered only while the file is downloading.
+  /// During rendering it would do nothing, which read as a broken button.
+  bool _prepareDownloading = false;
+
   @override
   void initState() {
     super.initState();
@@ -194,13 +198,8 @@ class _EditorState extends ConsumerState<_Editor> {
       await engine.ensureDocumentContent(widget.document.id);
     }
     if (!mounted) return;
-    if (widget.document.type == DocumentType.pdf) {
-      unawaited(
-        ref
-            .read(documentTextServiceProvider)
-            .ensureOutline(widget.document.id),
-      );
-    }
+    // The outline is built in _finishPrepare, after the first page is up. On
+    // web it competed with the first render for the only thread there is.
 
     if (!needsFile) {
       _finishPrepare();
@@ -224,8 +223,10 @@ class _EditorState extends ConsumerState<_Editor> {
       if (!mounted) return;
       if (record?.remoteKey != null) {
         _setPrepare('Downloading file…', 0.04);
+        setState(() => _prepareDownloading = true);
         await _waitForLocalFile();
         if (!mounted) return;
+        setState(() => _prepareDownloading = false);
         if (await assets.hasBytes(id)) continue;
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
@@ -425,9 +426,10 @@ class _EditorState extends ConsumerState<_Editor> {
     // Find-in-document builds its own index when opened. Starting it here
     // on a multi-thousand-page PDF fights the UI right after first paint.
     // Bookmarks are cheap (catalog objects, not a page loop) so the Outline
-    // tab can fill in after this frame.
-    if (widget.document.type == DocumentType.pdf &&
-        widget.document.outline == null) {
+    // tab can fill in after this frame. Asked even when an outline is stored:
+    // ensureOutline returns at once for a real one, and retries an empty `[]`
+    // with the native parser once per process.
+    if (widget.document.type == DocumentType.pdf) {
       unawaited(
         ref.read(documentTextServiceProvider).ensureOutline(widget.document.id),
       );
@@ -982,10 +984,13 @@ class _EditorState extends ConsumerState<_Editor> {
               fraction: _prepareFraction,
               pageCount: state.pages.length,
               paused: ref.watch(syncPausedProvider),
-              onPause: () =>
-                  ref.read(syncPausedProvider.notifier).setPaused(true),
-              onResume: () =>
-                  ref.read(syncPausedProvider.notifier).setPaused(false),
+              onPause: _prepareDownloading
+                  ? () => ref.read(syncPausedProvider.notifier).setPaused(true)
+                  : null,
+              onResume: _prepareDownloading
+                  ? () =>
+                      ref.read(syncPausedProvider.notifier).setPaused(false)
+                  : null,
               onClose: _leaveDocument,
             ),
           ),

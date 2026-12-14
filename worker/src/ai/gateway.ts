@@ -13,7 +13,7 @@
 
 import { isStaffUid } from '../admin-store';
 import { requireUid, requireUser } from '../auth';
-import { AiCache, cacheKey, hashImage } from './cache';
+import { AiCache, cacheKey, cacheVersionFor, hashImage } from './cache';
 import { actualCost, estimateCost } from './pricing';
 import { AiQuotaError, type AiImage } from './provider';
 import {
@@ -132,7 +132,7 @@ export async function handleAiGenerate(
   // would pay for the same work twice.
   for (const candidate of chain) {
     const key = await cacheKey({
-      promptVersion: settings.promptVersion,
+      promptVersion: cacheVersionFor(settings.promptVersion, candidate.provider, images.length),
       model: candidate.model,
       prompt,
       imageHashes,
@@ -221,7 +221,7 @@ export async function handleAiGenerate(
   const usd = actualCost(response.model, inputTokens, outputTokens);
 
   const storeKey = await cacheKey({
-    promptVersion: settings.promptVersion,
+    promptVersion: cacheVersionFor(settings.promptVersion, response.provider, images.length),
     model: response.model,
     prompt,
     imageHashes,

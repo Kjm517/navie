@@ -2,9 +2,31 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "notably-worker",
+      "runtimeExecutable": "pwsh",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "Set-Location worker; npx wrangler dev --port 8787 --ip 127.0.0.1"
+      ],
+      "port": 8787
+    },
+    {
+      "name": "notably-web",
+      "runtimeExecutable": "pwsh",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "./scripts/sync-env.ps1; if ($LASTEXITCODE) { exit $LASTEXITCODE }; flutter run -d web-server --web-port=5000 --web-hostname=localhost --dart-define-from-file=.dart_defines.json"
+      ],
+      "port": 5000
+    },
+    {
       "name": "notably-web-preview",
       "runtimeExecutable": "python3",
-      "runtimeArgs": ["/private/tmp/claude-501/-Users-fdc-ren-nc-android-Desktop-good-notes-replica/ba86ae92-bf2b-4453-9537-3374f8ff900a/scratchpad/serve.py"],
+      "runtimeArgs": [
+        "/private/tmp/claude-501/-Users-fdc-ren-nc-android-Desktop-good-notes-replica/ba86ae92-bf2b-4453-9537-3374f8ff900a/scratchpad/serve.py"
+      ],
       "port": 8777
     }
   ]

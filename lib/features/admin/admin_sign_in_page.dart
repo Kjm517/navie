@@ -52,6 +52,35 @@ class _AdminSignInPageState extends ConsumerState<AdminSignInPage> {
     }
   }
 
+  /// Emails a reset link to the address typed above. Staff accounts that came
+  /// over from Supabase have no password on Neon until this is used once.
+  Future<void> _forgotPassword() async {
+    final auth = ref.read(adminAuthRepositoryProvider);
+    if (auth == null) return;
+    final email = _email.text.trim();
+    if (!email.contains('@')) {
+      setState(() => _error = 'Enter your staff email above, then tap Forgot password.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await auth.sendPasswordReset(email);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('If $email has an account, a reset link is on its way.')),
+      );
+    } on AuthFailure catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = context.tokens;
@@ -69,6 +98,7 @@ class _AdminSignInPageState extends ConsumerState<AdminSignInPage> {
       onToggleObscure: () => setState(() => _obscure = !_obscure),
       onKeepSignedIn: (v) => setState(() => _keepSignedIn = v),
       onSubmit: _submit,
+      onForgotPassword: _forgotPassword,
     );
 
     return Scaffold(
@@ -210,6 +240,7 @@ class _AdminSignInForm extends StatelessWidget {
     required this.onToggleObscure,
     required this.onKeepSignedIn,
     required this.onSubmit,
+    required this.onForgotPassword,
   });
 
   final TextEditingController email;
@@ -221,6 +252,7 @@ class _AdminSignInForm extends StatelessWidget {
   final VoidCallback onToggleObscure;
   final ValueChanged<bool> onKeepSignedIn;
   final VoidCallback onSubmit;
+  final VoidCallback onForgotPassword;
 
   @override
   Widget build(BuildContext context) {
@@ -320,9 +352,16 @@ class _AdminSignInForm extends StatelessWidget {
                   ),
                 ),
                 const Spacer(),
-                Text(
-                  'Forgot password?',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.accentText),
+                InkWell(
+                  onTap: busy ? null : onForgotPassword,
+                  borderRadius: BorderRadius.circular(6),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                    child: Text(
+                      'Forgot password?',
+                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.accentText),
+                    ),
+                  ),
                 ),
               ],
             ),

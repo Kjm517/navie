@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
@@ -75,13 +76,19 @@ class FigureHarvest {
     required this.pagesRead,
     required this.pagesWithText,
     this.pagesWithFigure = 0,
+    this.figures = const [],
   });
 
   const FigureHarvest.empty()
       : questions = const [],
         pagesRead = 0,
         pagesWithText = 0,
-        pagesWithFigure = 0;
+        pagesWithFigure = 0,
+        figures = const [];
+
+  /// Every illustration found, labelled or not. A picture with no usable
+  /// labels is still the best reference for drawing a label-free version.
+  final List<FigureRef> figures;
 
   final List<QuizQuestion> questions;
   final int pagesRead;
@@ -137,10 +144,13 @@ class QuizSourceLocator {
     /// it the labels alone decide what counts as a figure, which is how a
     /// lecture slide's subtitle became a quiz answer.
     PageBackgroundService? backgrounds,
+    /// How the items are answered; each figure is built for this mode.
+    IdentificationMode mode = IdentificationMode.written,
   }) async {
     if (pages.isEmpty) return const FigureHarvest.empty();
     final reader = _acquireReader();
     final out = <QuizQuestion>[];
+    final figures = <FigureRef>[];
     var pagesWithText = 0;
     var pagesWithFigure = 0;
     try {
@@ -159,21 +169,81 @@ class QuizSourceLocator {
         final regions = await _figuresOn(page, lines, backgrounds);
         if (regions.isEmpty) continue;
         pagesWithFigure++;
+        final merged = mergeStackedLabelLines(lines);
 
-        for (final region in regions) {
+        // Each line has one owner: the nearest picture it reaches, the
+        // earlier one on an exact tie. Without the tie-break a label centred
+        // between two panels belonged to both, and one asked about a word
+        // pointing into the other.
+        int? ownerOf(PdfTextLine line) {
+          int? best;
+          var bestDistance = double.infinity;
+          for (var k = 0; k < regions.length; k++) {
+            if (!_reaches(regions[k].box, line)) continue;
+            final d = _distance(regions[k].box, line);
+            if (d < bestDistance) {
+              best = k;
+              bestDistance = d;
+            }
+          }
+          return best;
+        }
+
+        for (var r = 0; r < regions.length; r++) {
+          final region = regions[r];
           if (out.length >= maxQuestions) break;
           // Only the lines inside the picture. The slide's title and bullets
           // sit outside it, so they cannot become answers.
+          // A label within reach of two pictures (stacked panels A and B)
+          // belongs to the nearer one only; otherwise panel B asks about a
+          // word that points into panel A.
+          bool belongs(PdfTextLine line) => ownerOf(line) == r;
+          // For the text-panel test, only what lies wholly on the picture:
+          // body text beside it must not count against it.
           final inside = [
             for (final line in lines)
-              if (_within(region.box, line)) line,
+              if (_within(region.box, line) && belongs(line)) line,
           ];
-          final labels = harvestFigureLabels(inside, assumeFigure: true);
-          if (labels.length < 2) continue;
+          // Labels are joined over the whole page first, then kept when they
+          // start on the picture: "Cell / membrane" set at the drawing's edge
+          // used to lose "membrane" to the cut and be asked as "Cell".
+          final labelLines = [
+            for (final line in merged)
+              if (belongs(line)) line,
+          ];
+          // Sentences inside the box: a text panel, not a picture.
+          if (looksLikeTextPanel(inside)) {
+            debugPrint('Figure scan: page ${page.pageIndex} region is a text panel');
+            continue;
+          }
+          figures.add((
+            pageIndex: page.pageIndex,
+            box: region.box,
+            labels: [
+              for (final l in labelLines)
+                QuizHighlight(x: l.x, y: l.y, w: l.w, h: l.h),
+            ],
+          ));
+          final labels = harvestFigureLabels(
+            labelLines,
+            assumeFigure: true,
+            premerged: true,
+          );
+          if (labels.length < 2) {
+            // An unlabelled micrograph whose caption says what the arrows
+            // mark is still an identification question.
+            final caption = figureCaption(region.box, lines);
+            final q = caption == null
+                ? null
+                : arrowQuestion(page.pageIndex, region.box, caption);
+            if (q != null) out.add(q);
+            continue;
+          }
           out.addAll(
-            identificationFromLabels(
+            identificationItemsFromLabels(
               page.pageIndex,
               labels,
+              mode: mode,
               max: maxQuestions - out.length,
               region: region.box,
             ),
@@ -188,7 +258,29 @@ class QuizSourceLocator {
       pagesRead: pages.length,
       pagesWithText: pagesWithText,
       pagesWithFigure: pagesWithFigure,
+      figures: figures,
     );
+  }
+
+  /// Whether [line] starts on [region] (with slack) or has its centre there.
+  ///
+  /// Lenient on purpose: a label set at a drawing's edge runs past it, and a
+  /// whole-line containment test dropped exactly those — the crop is grown to
+  /// fit the label afterwards.
+  static bool _reaches(QuizHighlight region, PdfTextLine line, {double slack = 0.03}) {
+    bool inX(double x) => x >= region.x - slack && x <= region.x + region.w + slack;
+    bool inY(double y) => y >= region.y - slack && y <= region.y + region.h + slack;
+    final cy = line.y + line.h / 2;
+    if (!inY(cy)) return false;
+    return inX(line.x) || inX(line.x + line.w / 2);
+  }
+
+  /// How far [line]'s centre lies outside [region]; 0 when inside.
+  static double _distance(QuizHighlight region, PdfTextLine line) {
+    final cx = line.x + line.w / 2, cy = line.y + line.h / 2;
+    final dx = math.max(0.0, math.max(region.x - cx, cx - (region.x + region.w)));
+    final dy = math.max(0.0, math.max(region.y - cy, cy - (region.y + region.h)));
+    return math.sqrt(dx * dx + dy * dy);
   }
 
   /// Whether a text line falls within [region], allowing a little overhang for
@@ -262,7 +354,16 @@ class QuizSourceLocator {
     final fallback = candidatePages.isEmpty ? 0 : candidatePages.first;
     // A found answer belongs to the answer, wherever the tap came from. A
     // failure only holds for the pages it actually looked at.
-    final foundKey = '$documentId|${target.answer}';
+    // A prompt is not unique to one place: two worksheets cut from the same
+    // PDF can each ask "What is the value of x?". When the prompt is what is
+    // searched for (a true/false claim, a calculation, a lifted question), a
+    // found match is keyed by where it was looked for too, so one quiz never
+    // reuses the other's page and highlight.
+    final promptBased =
+        target.prompt.isNotEmpty && target.answer == target.prompt;
+    final foundKey = promptBased
+        ? '$documentId|${target.answer}|${target.sourcePageIndex}|${candidatePages.join(',')}'
+        : '$documentId|${target.answer}';
     final missKey = '$foundKey|${candidatePages.join(',')}|${sourcePages.length}';
     final cached = _cache[foundKey] ?? _cache[missKey];
     if (cached != null) return cached;
@@ -522,7 +623,11 @@ class _PageReader {
         final bytes = await _assets.getBytes(assetId);
         if (bytes == null) return null;
         try {
-          return await PdfDocument.openData(bytes);
+          // Named so pdfrx does not hash the whole file on the UI thread.
+          return await PdfDocument.openData(
+            bytes,
+            sourceName: 'quiz:$assetId',
+          );
         } catch (e) {
           debugPrint('Highlight lookup could not open the PDF: $e');
           return null;

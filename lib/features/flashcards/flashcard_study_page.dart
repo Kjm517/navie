@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/design.dart';
 import '../../core/db/database.dart';
+import '../editor/quiz/quiz_models.dart';
+import '../editor/quiz/quiz_source_preview.dart';
 import 'flashcards_providers.dart';
 import 'flashcards_repository.dart';
 import 'srs.dart';
@@ -19,14 +21,19 @@ class FlashcardStudyPage extends ConsumerStatefulWidget {
     super.key,
     required this.deckId,
     required this.deckTitle,
+    this.documentId,
   });
 
   final String deckId;
   final String deckTitle;
 
+  /// The document the deck was generated from, for "Reference". Null for a
+  /// hand-made deck, or once the source has been deleted (the deck outlives
+  /// it by design), and then there is nothing to show.
+  final String? documentId;
+
   @override
-  ConsumerState<FlashcardStudyPage> createState() =>
-      _FlashcardStudyPageState();
+  ConsumerState<FlashcardStudyPage> createState() => _FlashcardStudyPageState();
 }
 
 class _FlashcardStudyPageState extends ConsumerState<FlashcardStudyPage> {
@@ -52,22 +59,19 @@ class _FlashcardStudyPageState extends ConsumerState<FlashcardStudyPage> {
   }
 
   Future<void> _load() async {
-    final cards = await ref.read(flashcardsRepositoryProvider).cardsIn(
-          widget.deckId,
-        );
+    final cards = await ref
+        .read(flashcardsRepositoryProvider)
+        .cardsIn(widget.deckId);
     if (!mounted) return;
     setState(() {
       _queue
         ..clear()
-        ..addAll(
-          buildSession(cards, stateOf: srsStateOf, now: DateTime.now()),
-        );
+        ..addAll(buildSession(cards, stateOf: srsStateOf, now: DateTime.now()));
       _loaded = true;
     });
   }
 
-  Flashcard? get _current =>
-      _index < _queue.length ? _queue[_index] : null;
+  Flashcard? get _current => _index < _queue.length ? _queue[_index] : null;
 
   Future<void> _grade(ReviewGrade grade) async {
     final card = _current;
@@ -110,6 +114,25 @@ class _FlashcardStudyPageState extends ConsumerState<FlashcardStudyPage> {
     ref.invalidate(deckSummariesProvider);
   }
 
+  /// Opens the cited page, highlighting the answer where it can be found —
+  /// the same preview quizzes use for "See page".
+  void _openReference(Flashcard card) {
+    final documentId = widget.documentId;
+    final page = card.sourcePage;
+    if (documentId == null || page == null) return;
+    final pageIndex = page - 1;
+    QuizSourcePreview.show(
+      context,
+      documentId: documentId,
+      pageIndex: pageIndex,
+      target: QuizSourceTarget(
+        answer: card.back,
+        prompt: card.front,
+        sourcePageIndex: pageIndex,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = context.tokens;
@@ -136,15 +159,18 @@ class _FlashcardStudyPageState extends ConsumerState<FlashcardStudyPage> {
       body: !_loaded
           ? const Center(child: CircularProgressIndicator())
           : card == null
-              ? _Done(answered: _answered, again: _again, seen: _seen.length)
-              : _CardView(
-                  card: card,
-                  revealed: _revealed,
-                  position: _index + 1,
-                  total: _queue.length,
-                  onReveal: () => setState(() => _revealed = true),
-                  onGrade: _grading ? null : _grade,
-                ),
+          ? _Done(answered: _answered, again: _again, seen: _seen.length)
+          : _CardView(
+              card: card,
+              revealed: _revealed,
+              position: _index + 1,
+              total: _queue.length,
+              onReveal: () => setState(() => _revealed = true),
+              onGrade: _grading ? null : _grade,
+              onReference: widget.documentId == null || card.sourcePage == null
+                  ? null
+                  : () => _openReference(card),
+            ),
     );
   }
 }
@@ -157,6 +183,7 @@ class _CardView extends StatelessWidget {
     required this.total,
     required this.onReveal,
     required this.onGrade,
+    this.onReference,
   });
 
   final Flashcard card;
@@ -164,6 +191,10 @@ class _CardView extends StatelessWidget {
   final int position;
   final int total;
   final VoidCallback onReveal;
+
+  /// Shows the source page; null when the card cites none or the deck has
+  /// no document to open.
+  final VoidCallback? onReference;
 
   /// Null while an answer is being saved, which disables the grade buttons.
   final void Function(ReviewGrade)? onGrade;
@@ -213,15 +244,15 @@ class _CardView extends StatelessWidget {
                     ],
                     if (revealed) ...[
                       const SizedBox(height: 22),
-                      Container(
-                        height: 1,
-                        width: 60,
-                        color: t.line,
-                      ),
+                      Container(height: 1, width: 60, color: t.line),
                       const SizedBox(height: 22),
                       Text(
                         card.back,
-                        textAlign: TextAlign.center,
+                        // A formula with its symbols, or a worked solution,
+                        // is a column of steps and reads badly centred.
+                        textAlign: card.back.contains('\n')
+                            ? TextAlign.start
+                            : TextAlign.center,
                         style: TextStyle(
                           fontSize: 18,
                           height: 1.45,
@@ -229,12 +260,28 @@ class _CardView extends StatelessWidget {
                         ),
                       ),
                       if (card.sourcePage != null) ...[
-                        const SizedBox(height: 16),
-                        Text(
-                          'page ${card.sourcePage}',
-                          style:
-                              AppTokens.mono(size: 11, color: t.textFaint),
-                        ),
+                        const SizedBox(height: 14),
+                        if (onReference != null)
+                          TextButton.icon(
+                            onPressed: onReference,
+                            style: TextButton.styleFrom(
+                              foregroundColor: t.accentText,
+                            ),
+                            icon: const Icon(Icons.menu_book_rounded, size: 16),
+                            label: Text(
+                              'Reference · page ${card.sourcePage}',
+                              style: AppTokens.mono(
+                                size: 11.5,
+                                weight: FontWeight.w600,
+                                color: t.accentText,
+                              ),
+                            ),
+                          )
+                        else
+                          Text(
+                            'page ${card.sourcePage}',
+                            style: AppTokens.mono(size: 11, color: t.textFaint),
+                          ),
                       ],
                     ],
                   ],
@@ -310,8 +357,7 @@ class _GradeBar extends StatelessWidget {
                         const SizedBox(height: 3),
                         Text(
                           _intervalLabel(grade),
-                          style:
-                              AppTokens.mono(size: 10.5, color: t.textFaint),
+                          style: AppTokens.mono(size: 10.5, color: t.textFaint),
                         ),
                       ],
                     ),
@@ -378,10 +424,10 @@ class _Done extends StatelessWidget {
             Text(
               nothingToDo
                   ? 'Every card in this deck is scheduled for later. Come '
-                      'back when one is due — reviewing early is what makes '
-                      'spacing stop working.'
+                        'back when one is due — reviewing early is what makes '
+                        'spacing stop working.'
                   : '$seen ${seen == 1 ? 'card' : 'cards'} reviewed'
-                      '${again > 0 ? ', $again needed another look' : ''}.',
+                        '${again > 0 ? ', $again needed another look' : ''}.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 13.5, height: 1.5, color: t.textMuted),
             ),

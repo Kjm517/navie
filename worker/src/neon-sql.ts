@@ -178,8 +178,13 @@ export async function adminRoleAsOwner(
   uid: string,
 ): Promise<string | null> {
   const sql = connect(databaseUrl);
+  // public.is_admin() also counts the admin Role set in Neon Console, so a
+  // row that says 'viewer' (or no row) can still come back 'admin'.
   const rows = (await sql`
-    select role from public.admins where user_id = ${uid.trim()} limit 1
-  `) as Array<{ role?: string }>;
+    select
+      (select role from public.admins where user_id = ${uid.trim()} limit 1) as role,
+      public.is_admin(${uid.trim()}) as is_admin
+  `) as Array<{ role?: string | null; is_admin?: boolean }>;
+  if (rows[0]?.is_admin) return 'admin';
   return rows[0]?.role ?? null;
 }

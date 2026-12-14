@@ -18,6 +18,7 @@ import { finishSettledPurges, isUserDeleted } from './admin-data';
 import { purgeUserData } from './neon-sql';
 import { MAX_UPLOAD_MS, deadlineStream } from './upload-deadline';
 import { handleAiGenerate, handleAiUsage } from './ai/gateway';
+import { handleIdentificationArt } from './ai/identification-art';
 import { handleAdmin } from './admin';
 import { handleAuthProxy } from './neon-auth-proxy';
 import { handleUserTelemetry } from './user-telemetry';
@@ -380,6 +381,8 @@ async function handleAiRoutes(
         return withCors(await handleAiGenerate(request, env));
       case 'GET /ai/usage':
         return withCors(await handleAiUsage(request, env));
+      case 'POST /ai/identification-art':
+        return withCors(await handleIdentificationArt(request, env));
       default:
         return withCors(json({ error: 'Not found' }, 404));
     }

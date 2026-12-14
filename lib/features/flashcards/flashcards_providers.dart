@@ -12,10 +12,7 @@ import 'srs.dart';
 /// re-filtered) the moment someone signs in or out.
 final flashcardsRepositoryProvider = Provider<FlashcardsRepository>((ref) {
   final user = ref.watch(authStateProvider).asData?.value;
-  return FlashcardsRepository(
-    ref.watch(databaseProvider),
-    ownerUid: user?.uid,
-  );
+  return FlashcardsRepository(ref.watch(databaseProvider), ownerUid: user?.uid);
 });
 
 /// A deck plus what is waiting in it right now.
@@ -65,9 +62,9 @@ final deckSummariesProvider = StreamProvider<List<DeckSummary>>((ref) {
   return decks.asyncMap((rows) async {
     if (rows.isEmpty) return const <DeckSummary>[];
 
-    final cards = await (db.select(db.flashcards)
-          ..where((c) => c.deletedAt.isNull()))
-        .get();
+    final cards = await (db.select(
+      db.flashcards,
+    )..where((c) => c.deletedAt.isNull())).get();
 
     final byDeck = <String, List<Flashcard>>{};
     for (final card in cards) {
@@ -83,11 +80,7 @@ final deckSummariesProvider = StreamProvider<List<DeckSummary>>((ref) {
             stateOf: srsStateOf,
             now: now,
           );
-          return DeckSummary(
-            deck: deck,
-            due: counts.due,
-            fresh: counts.fresh,
-          );
+          return DeckSummary(deck: deck, due: counts.due, fresh: counts.fresh);
         }(),
     ];
     out.sort((a, b) => b.deck.createdAt.compareTo(a.deck.createdAt));
@@ -95,9 +88,29 @@ final deckSummariesProvider = StreamProvider<List<DeckSummary>>((ref) {
   });
 });
 
+/// Decks made from one document, newest first — its flashcard history.
+///
+/// Filtered from [deckSummariesProvider] rather than queried separately, so
+/// the due counts are computed once and the editor and the deck list can
+/// never disagree about what is waiting. Local rows only: this has to work
+/// on a plane, which is when people study.
+final documentDeckSummariesProvider =
+    Provider.family<AsyncValue<List<DeckSummary>>, String>((ref, documentId) {
+      return ref
+          .watch(deckSummariesProvider)
+          .whenData(
+            (decks) => [
+              for (final d in decks)
+                if (d.deck.documentId == documentId) d,
+            ],
+          );
+    });
+
 /// Cards in one deck, in authoring order.
-final deckCardsProvider =
-    StreamProvider.family<List<Flashcard>, String>((ref, deckId) {
+final deckCardsProvider = StreamProvider.family<List<Flashcard>, String>((
+  ref,
+  deckId,
+) {
   return ref.watch(flashcardsRepositoryProvider).watchCards(deckId);
 });
 
@@ -105,15 +118,19 @@ final deckCardsProvider =
 ///
 /// A plain Future, not a stream: recomputing mid-session as each answer
 /// lands would reshuffle the queue under the learner's hands.
-final studySessionProvider =
-    FutureProvider.family<List<Flashcard>, String>((ref, deckId) async {
+final studySessionProvider = FutureProvider.family<List<Flashcard>, String>((
+  ref,
+  deckId,
+) async {
   final cards = await ref.read(flashcardsRepositoryProvider).cardsIn(deckId);
   return buildSession(cards, stateOf: srsStateOf, now: DateTime.now());
 });
 
 /// Total cards waiting across every deck — the badge on the entry point.
 final flashcardsWaitingProvider = Provider<int>((ref) {
-  return ref.watch(deckSummariesProvider).maybeWhen(
+  return ref
+      .watch(deckSummariesProvider)
+      .maybeWhen(
         data: (decks) => decks.fold<int>(0, (sum, d) => sum + d.waiting),
         orElse: () => 0,
       );
@@ -144,6 +161,7 @@ class FlashcardDeckGenerator {
     String? documentId,
     String sourceLabel = '',
     String? additionalInstructions,
+    bool problemSolving = false,
   }) async {
     final cards = await generateFlashcards(
       ai: ai,
@@ -151,6 +169,7 @@ class FlashcardDeckGenerator {
       count: count,
       documentId: documentId,
       additionalInstructions: additionalInstructions,
+      problemSolving: problemSolving,
     );
     return repo.createDeck(
       title: title,

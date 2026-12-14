@@ -263,17 +263,51 @@ alter table public.admins enable row level security;
 -- with a bare `exists (select 1 from public.admins ...)` inside a policy on
 -- public.admins is 42P17 infinite recursion. security definer reads the table
 -- without re-entering RLS.
+--
+-- Admin comes from either place:
+--   1. a public.admins row with role 'admin' (the console's Team page), or
+--   2. the Role column in Neon Console -> Auth -> Users set to admin.
+-- (2) is read here and nowhere else: the Worker asks this function rather
+-- than repeating the rule. Better Auth stores roles comma-separated
+-- ("admin,user") and a banned user never counts. The identity table is
+-- probed first because some branches only have neon_auth.users_sync, which
+-- has no role column (see resolveIdentityTable in worker/src/neon-sql.ts).
 create or replace function public.is_admin(uid text default auth.user_id())
 returns boolean
-language sql
+language plpgsql
 stable
 security definer
 set search_path = public
 as $$
-  select exists (
+declare
+  neon_admin boolean := false;
+begin
+  if uid is null then
+    return false;
+  end if;
+  if exists (
     select 1 from public.admins a
     where a.user_id = uid and a.role = 'admin'
-  );
+  ) then
+    return true;
+  end if;
+  if exists (
+    select 1 from information_schema.columns
+    where table_schema = 'neon_auth' and table_name = 'user'
+      and column_name in ('role', 'banned')
+    having count(*) = 2
+  ) then
+    execute $q$
+      select exists (
+        select 1 from neon_auth."user" u
+        where u.id::text = $1
+          and u.banned is not true
+          and 'admin' = any(string_to_array(replace(coalesce(u.role, ''), ' ', ''), ','))
+      )
+    $q$ into neon_admin using uid;
+  end if;
+  return coalesce(neon_admin, false);
+end;
 $$;
 
 revoke all on function public.is_admin(text) from public;
@@ -289,7 +323,7 @@ as $$
   select exists (
     select 1 from public.admins a
     where a.user_id = uid and a.role in ('admin', 'viewer')
-  );
+  ) or public.is_admin(uid);
 $$;
 
 revoke all on function public.is_staff(text) from public;

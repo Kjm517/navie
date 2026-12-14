@@ -170,10 +170,23 @@ export class WorkersAiProvider implements AiProvider {
     // The binding takes the bare model id; the free/ prefix is ours, for
     // pricing, and must not be sent on.
     const id = model.startsWith('free/') ? model.slice(5) : model;
-    const input: Record<string, unknown> = request.images?.length
+    const images = request.images ?? [];
+    // Llama 3.2 Vision takes exactly one image. Sending the first page of a
+    // twelve-page problem set and dropping the rest "succeeds" with a quiz
+    // about page one — so refuse, and let the chain fall through to a model
+    // that can read them all.
+    if (images.length > 1) {
+      throw new AiUnavailableError(
+        `${id} reads one image per request; ${images.length} were sent.`,
+      );
+    }
+    // max_tokens on both paths: the vision model's default is a few hundred
+    // tokens, which cut every quiz off mid-array and read as a success.
+    const input: Record<string, unknown> = images.length
       ? {
           prompt: request.prompt,
-          image: [...atob(request.images[0].data)].map((c) => c.charCodeAt(0)),
+          image: [...atob(images[0].data)].map((c) => c.charCodeAt(0)),
+          max_tokens: request.maxOutputTokens,
         }
       : { prompt: request.prompt, max_tokens: request.maxOutputTokens };
     let out: unknown;

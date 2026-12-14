@@ -760,7 +760,8 @@ class _ReviewQuestion extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = context.tokens;
     final tablet =
-        MediaQuery.sizeOf(context).shortestSide >= AppBreakpoints.tabletShortest;
+        MediaQuery.sizeOf(context).shortestSide >=
+        AppBreakpoints.tabletShortest;
     final ok = answer?.correct ?? false;
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -798,6 +799,10 @@ class _ReviewQuestion extends StatelessWidget {
                 ),
               ],
             ),
+            if (question.answerOrigin case final origin?) ...[
+              const SizedBox(height: 8),
+              QuizAnswerOriginNote(origin: origin, tablet: tablet),
+            ],
             const SizedBox(height: 8),
             QuizExplanationText(
               explanation: question.explanation,

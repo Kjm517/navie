@@ -15,6 +15,11 @@ bucket_name = "notably-files"
 [triggers]
 crons = ["17 * * * *"]
 
+# Cloudflare Workers AI — has a daily free allowance, so it goes first in the
+# AI chain. It always runs on Cloudflare, so `wrangler dev` needs a login.
+[ai]
+binding = "AI"
+
 [vars]
 # ---------------------------------------------------------------------------
 # Neon. Read the first two for your branch with:
@@ -103,10 +108,8 @@ AUTH_REDIRECT_ALLOWLIST = "notably://auth,http://localhost:5000"
 # database_name = "notably-ai-usage"
 # database_id = "PASTE_ID_HERE"
 
-# Cloudflare Workers AI — has a daily free allowance, so it goes first.
-# [ai]
-# binding = "AI"
-
+# Cloudflare Workers AI is bound above [vars]: a TOML table header claims every
+# key after it, so declared here it would swallow the AI_* settings below.
 
 # Free tier leads; the paid model is only reached when it is exhausted.
 AI_TEXT_PROVIDER = "workers-ai"
@@ -127,7 +130,18 @@ AI_CACHE_ENABLED = "true"
 # "user" scopes cache entries per account. Safer, and gives up most of the
 # saving, because a hash collision already means the input bytes were identical.
 AI_CACHE_SCOPE = "global"
-ENABLE_IMAGE_GENERATION = "false"
+# Identification diagrams. Only used to fill a gap when the selected pages
+# have no labelled figure, and only on free Workers AI models: FLUX.2 klein
+# draws from the PDF figure, Moondream finds the parts in what was drawn.
+# One picture with its checks is roughly 260 of the account's 10,000 free
+# neurons a day, so the caps below keep images from starving text quizzes.
+# Nothing generated reaches a quiz until the student accepts it in the app.
+ENABLE_IMAGE_GENERATION = "true"
+AI_IMAGE_MODEL = "free/@cf/black-forest-labs/flux-2-klein-4b"
+AI_IMAGE_MODEL_TEXT_ONLY = "free/@cf/black-forest-labs/flux-1-schnell"
+AI_LOCATOR_MODEL = "@cf/moondream/moondream3.1-9B-A2B"
+MAX_IMAGE_GENERATIONS_PER_DAY = "20"
+MAX_IMAGE_GENERATIONS_PER_USER = "6"
 
 # Hard stops. MONTHLY_AI_BUDGET is checked before every paid call.
 MONTHLY_AI_BUDGET = "10"
