@@ -1029,7 +1029,20 @@ class _QuizFlowState extends ConsumerState<QuizFlow> {
       _answers[_index] = QuizAnswer(
         choiceIndex: null,
         written: written,
-        correct: answersMatch(written, q.acceptedAnswer),
+        correct: q.kind == QuizKind.problemSolving
+            ? gradeProblemSolution(
+                written: written,
+                accepted: q.acceptedAnswer,
+                explanation: q.explanation,
+              ).correct
+            : answersMatch(written, q.acceptedAnswer),
+        score: q.kind == QuizKind.problemSolving
+            ? gradeProblemSolution(
+                written: written,
+                accepted: q.acceptedAnswer,
+                explanation: q.explanation,
+              ).score
+            : null,
       );
       _revealed = true;
     });
@@ -2260,10 +2273,17 @@ class _TakingView extends StatelessWidget {
               TextField(
                 controller: shortAnswer,
                 enabled: !revealed,
+                minLines: question.kind == QuizKind.problemSolving ? 4 : 1,
+                maxLines: question.kind == QuizKind.problemSolving ? 8 : 1,
                 style: TextStyle(fontSize: tablet ? 20 : 16),
                 textInputAction: TextInputAction.done,
                 onSubmitted: (_) => onSubmitWritten(),
-                decoration: const InputDecoration(hintText: 'Type your answer'),
+                decoration: InputDecoration(
+                  hintText: question.kind == QuizKind.problemSolving
+                      ? 'Show your steps, then put the final answer on the last line'
+                      : 'Type your answer',
+                  alignLabelWithHint: true,
+                ),
               ),
               const SizedBox(height: 10),
               if (!revealed)
@@ -2290,9 +2310,11 @@ class _TakingView extends StatelessWidget {
                       (answer?.correct ?? false)
                           ? 'Correct — ${question.acceptedAnswer}'
                           : (answer?.score ?? 0) > 0
-                          ? '${answer!.parts.where((p) => p.correct).length} of '
-                                '${answer!.parts.length} right — '
-                                '${question.acceptedAnswer}'
+                          ? question.kind == QuizKind.problemSolving
+                              ? 'Partial credit · ${((answer!.score ?? 0) * 100).round()}% — ${question.acceptedAnswer}'
+                              : '${answer!.parts.where((p) => p.correct).length} of '
+                                    '${answer!.parts.length} right — '
+                                    '${question.acceptedAnswer}'
                           : 'Answer — ${question.acceptedAnswer}',
                       style: TextStyle(
                         fontSize: tablet ? 18 : 15,

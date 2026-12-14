@@ -1006,6 +1006,39 @@ bool answersMatch(String written, String accepted) {
   return a == b || b.contains(a) || a.contains(b);
 }
 
+/// Grades a calculation from its final answer and the intermediate results in
+/// the generated worked solution. Missing solution steps retain answer-only
+/// grading, so older history and sparse model responses remain compatible.
+QuizAnswer gradeProblemSolution({
+  required String written,
+  required String accepted,
+  required String explanation,
+}) {
+  final steps = RegExp(
+    r'^Step\s+\d+\s*:\s*.*?=\s*([^=\n]+)$',
+    multiLine: true,
+    caseSensitive: false,
+  ).allMatches(explanation).map((m) => m.group(1)!.trim()).toList();
+  final lines = written.trim().split(RegExp(r'\r?\n'));
+  final finalAnswer = lines.isEmpty ? '' : lines.last.trim();
+  final correct = answersMatch(finalAnswer, accepted);
+  if (steps.isEmpty) {
+    return QuizAnswer(choiceIndex: null, written: written, correct: correct);
+  }
+  final work = written.toLowerCase().replaceAll(',', '');
+  final correctSteps = steps.where((step) {
+    final normalized = step.toLowerCase().replaceAll(',', '');
+    return normalized.isNotEmpty && work.contains(normalized);
+  }).length;
+  final score = (correctSteps + (correct ? 1 : 0)) / (steps.length + 1);
+  return QuizAnswer(
+    choiceIndex: null,
+    written: written,
+    correct: correct && correctSteps == steps.length,
+    score: score,
+  );
+}
+
 final _numericAnswer = RegExp(
   r'^\s*([-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?(?:[eE][-+]?\d+)?)'
   // A fraction ("1/2") or a mixed number ("1 1/2"), read before the unit so

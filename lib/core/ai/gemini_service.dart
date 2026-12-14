@@ -285,6 +285,8 @@ PROBLEM SOLVING
 - "acceptedAnswer" is the correct option's text, value and unit, e.g. "1.879 in".
 - "sourceQuote" for a problemSolving item is the sentence or line that gives the formula, copied exactly, or "".
 - The explanation for a problemSolving item is the worked solution below, not two sentences of facts.
+- Put the arithmetic in numbered lines beginning "Step 1:", "Step 2:", etc. Every step must end with its computed intermediate value and unit; these lines are the grading rubric for the student's work.
+- Include a final "Answer:" line after the numbered steps. Keep the final result and unit in acceptedAnswer.
 
 NEW NUMBERS EVERY TIME (variation ${Random().nextInt(900000) + 100000})
 - The source's problems and examples are templates, not questions to copy. Keep the situation and the formula; change EVERY given value to a different realistic one (18 teeth → 23 teeth, 1/2 in pitch → 5/8 in, 600 rpm → 750 rpm).
